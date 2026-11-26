@@ -256,6 +256,32 @@ int format_event(char *buf, size_t size, const tetra_rx_event_t *ev)
 	case TETRA_RX_EV_BURST:
 		put(&s, "BURST type=%u score=%.2f", ev->u.burst.burst_type, (double) ev->u.burst.sync_score);
 		break;
+	case TETRA_RX_EV_NEIGHBOURS: {
+		const tetra_rx_ev_nwrk_t *n = &ev->u.nwrk;
+
+		put(&s, "NWRK cells=%u load=%u resel=%u/%u/%u/%u dB", n->num_cells, n->cell_load,
+		    n->cell_reselect[0] * 2, n->cell_reselect[1] * 2, n->cell_reselect[2] * 2,
+		    n->cell_reselect[3] * 2);
+		if (n->have_network_time)
+			put(&s, " time=%02u:%02u:%02u y=%u off=%+dmin",
+			    (n->network_time_utc_s / 3600) % 24, (n->network_time_utc_s / 60) % 60,
+			    n->network_time_utc_s % 60, 2000 + n->network_time_year,
+			    n->network_time_offset_q * 15);
+		for (i = 0; n->cell && i < n->num_cells; i++) {
+			const tetra_rx_neighbour_t *c = &n->cell[i];
+
+			put(&s, " [id=%u carr=%u DL=%u LA=%u", c->cell_id, c->main_carrier,
+			    c->dl_freq_hz, c->location_area);
+			if (c->fields & TETRA_RX_NWRK_F_BSD)
+				put(&s, " svc=0x%03x", c->bs_service_details);
+			if (c->synchronised)
+				put(&s, " sync");
+			if (c->cell_load)
+				put(&s, " load=%u", c->cell_load);
+			put(&s, "]");
+		}
+		break;
+	}
 	default:
 		put(&s, "?");
 		break;

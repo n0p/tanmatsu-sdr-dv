@@ -4,8 +4,8 @@
 //
 // Keys
 //   LEFT / RIGHT      tune by one step            UP / DOWN   change the step
-//   TAB               next mode                   N A L U W D T   NFM / AM / LSB / USB / WFM / DMR / TETRA
-//   Fn+TAB            previous mode               0-9 .       enter a frequency in MHz, RETURN tunes
+//   TAB               mode picker (UP/DOWN choose, RETURN sets)
+//   N A L U W D T     direct shortcuts: NFM / AM / LSB / USB / WFM / DMR / TETRA
 //   + / -             RF gain up / down           G           automatic gain on / off
 //   Z                 wide / narrow spectrum      volume keys audio volume (starts muted)
 //   SPACE             NFM / AM / LSB / USB / WFM: squelch on / off
@@ -33,8 +33,11 @@
 #include "bsp/power.h"
 #include "decoder.h"
 #include "driver/gpio.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "follow.h"
+#include "mode_ext.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
@@ -53,10 +56,15 @@ volatile mem_ui_t g_mem_ui;
 volatile int      g_mem_bank;
 volatile bool     g_menu_open;
 volatile int      g_menu_sel;
+volatile bool     g_mode_open;  // TAB: choose the demodulation mode from a list
+volatile int      g_mode_sel;
 volatile bool     g_sq_adjust;
 volatile bool     g_help_open;
+volatile int      g_help_scroll;
 volatile bool     g_msgs_open;
 volatile int      g_msgs_scroll;
+volatile bool     g_calls_open;
+volatile int      g_calls_scroll;
 char              g_notice[96];
 volatile int64_t  g_notice_until;
 static int64_t    mem_ui_until;
@@ -77,6 +85,11 @@ static volatile bool settings_dirty;
 static int64_t       settings_dirty_at;
 static int           last_manual_gain = -1;
 static int           squelch_last     = SQUELCH_OFF;  // level to come back to when the squelch is switched on
+
+app_follow_t          g_follow;
+static follow_state_t follow_state;
+static bool           follow_applying;     // the follow itself is moving the receiver
+static uint32_t       tetra_ul_return_hz;  // where Fn+U came from
 
 // ---- settings ------------------------------------------------------------------------------------
 
@@ -114,6 +127,7 @@ static void settings_load(void) {
     if (nvs_get_i32(h, "sqlast", &i32) == ESP_OK && i32 >= -100 && i32 <= 0) squelch_last = i32;
     if (nvs_get_i32(h, "dmrts", &i32) == ESP_OK && i32 >= 0 && i32 <= DMR_SLOTS) g_set.dmr_slot = i32;
     if (nvs_get_i32(h, "tetrats", &i32) == ESP_OK && i32 >= 0 && i32 <= TETRA_SLOTS) g_set.tetra_slot = i32;
+    if (nvs_get_i32(h, "tfol", &i32) == ESP_OK) g_set.tetra_follow = i32 != 0;
     if (nvs_get_i32(h, "recfmt", &i32) == ESP_OK && i32 >= 0 && i32 < REC_FMT_COUNT) g_set.rec_format = i32;
     if (nvs_get_i32(h, "sdslog", &i32) == ESP_OK) g_set.sds_log = i32 != 0;
     nvs_close(h);
@@ -136,6 +150,7 @@ static void settings_save(void) {
     nvs_set_i32(h, "sqlast", squelch_last);
     nvs_set_i32(h, "dmrts", g_set.dmr_slot);
     nvs_set_i32(h, "tetrats", g_set.tetra_slot);
+    nvs_set_i32(h, "tfol", g_set.tetra_follow ? 1 : 0);
     nvs_set_i32(h, "recfmt", g_set.rec_format);
     nvs_set_i32(h, "sdslog", g_set.sds_log ? 1 : 0);
     nvs_commit(h);
@@ -144,7 +159,85 @@ static void settings_save(void) {
 
 // ---- actions -------------------------------------------------------------------------------------
 
+static void mode_set(bool open);  // defined with the overlays; the settings menu opens it
+
+// ---- TETRA follow and uplink ---------------------------------------------------------------------
+
+static void follow_publish(void) {
+    g_follow.active    = follow_state.active;
+    g_follow.home_hz   = follow_state.home_hz;
+    g_follow.target_hz = follow_state.target_hz;
+    g_follow.call_id   = follow_state.call_id;
+}
+
+// Moves the receiver without counting it as the user tuning: app_set_freq() would cancel the follow.
+static void follow_move(follow_action_t action, uint32_t hz) {
+    if (hz == 0) return;
+    follow_applying = true;
+    app_set_freq(hz);
+    follow_applying = false;
+    if (action == FOLLOW_TUNE) {
+        app_notice("TETRA follow: %u.%06u MHz, call %u   (ESC or any tune cancels)", (unsigned)(hz / 1000000),
+                   (unsigned)(hz % 1000000), (unsigned)follow_state.call_id);
+    } else {
+        app_notice("TETRA follow: back to the main carrier, %u.%06u MHz", (unsigned)(hz / 1000000),
+                   (unsigned)(hz % 1000000));
+    }
+}
+
+// Once per UI frame: give the follow the decoder's announcements and carry out what it decides.
+static void follow_poll_app(void) {
+    const follow_in_t in = {
+        .enabled     = g_set.tetra_follow,
+        .tetra       = g_set.mode == MODE_TETRA,
+        .cur_hz      = g_set.freq_hz,
+        .ann_seq     = g_tetra_dl.ann_seq,
+        .target_hz   = g_tetra_dl.target_hz,
+        .main_hz     = g_tetra_dl.main_hz,
+        .call_id     = g_tetra_dl.call_id,
+        .speech      = g_tetra_dl.speech,
+        .activity_us = (int64_t)g_tetra_dl.activity_ms * 1000,
+        .now_us      = esp_timer_get_time(),
+    };
+    uint32_t        hz = 0;
+    follow_action_t a  = follow_poll(&follow_state, &in, &hz);
+    if (a != FOLLOW_NONE) follow_move(a, hz);
+    follow_publish();
+}
+
+// Fn+U: the uplink of the cell the decoder is locked to, and back. On the uplink the TETRA
+// decoder switches to components/tetra_ul: it shows uplink bursts and channel-decoded blocks, and
+// full-slot TCH/S goes to the ETSI speech decoder when it is built in.
+void app_tetra_ul_toggle(void) {
+    if (g_set.mode != MODE_TETRA) {
+        app_notice("TETRA uplink: only in TETRA mode");
+        return;
+    }
+    uint32_t ul = g_tetra_dl.ul_freq_hz;
+    if (ul == 0) {
+        app_notice("TETRA uplink: no cell information yet");
+        return;
+    }
+    uint32_t f = g_set.freq_hz;
+    uint32_t d = f > ul ? f - ul : ul - f;
+    if (d < 1000) {
+        uint32_t back = tetra_ul_return_hz != 0 ? tetra_ul_return_hz : g_tetra_dl.main_hz;
+        if (back == 0) back = ul + 10000000u;  // 10 MHz is the usual TETRA duplex spacing
+        app_set_freq(back);
+        app_notice("TETRA downlink %u.%06u MHz", (unsigned)(back / 1000000), (unsigned)(back % 1000000));
+    } else {
+        tetra_ul_return_hz = f;
+        app_set_freq(ul);
+        app_notice("TETRA uplink %u.%06u MHz (uplink bursts, TCH/S audio)", (unsigned)(ul / 1000000),
+                   (unsigned)(ul % 1000000));
+    }
+}
+
 void app_set_freq(uint32_t hz) {
+    if (!follow_applying) {
+        follow_cancel(&follow_state);  // tuning by hand takes over
+        follow_publish();
+    }
     if (hz < FREQ_MIN_HZ) hz = FREQ_MIN_HZ;
     if (hz > FREQ_MAX_HZ) hz = FREQ_MAX_HZ;
     g_set.freq_hz = hz;
@@ -153,7 +246,8 @@ void app_set_freq(uint32_t hz) {
 
 void app_set_mode(demod_mode_t mode) {
     if (mode < 0 || mode >= MODE_COUNT) return;
-    g_set.mode = mode;
+    g_mode_open = false;
+    g_set.mode  = mode;
     settings_mark_dirty();
 }
 
@@ -400,7 +494,7 @@ void menu_item_text(int item, const char** label, char* value, size_t len) {
             break;
         case MENU_MODE:
             *label = "Mode";
-            snprintf(value, len, "%s", mode_names[g_set.mode]);
+            snprintf(value, len, "%s >", mode_names[g_set.mode]);
             break;
         case MENU_DMR_SLOT:
             *label = "DMR slot";
@@ -409,6 +503,10 @@ void menu_item_text(int item, const char** label, char* value, size_t len) {
         case MENU_TETRA_SLOT:
             *label = "TETRA slot";
             slot_name(g_set.tetra_slot, "TN", value, len);
+            break;
+        case MENU_TETRA_FOLLOW:
+            *label = "TETRA follow";
+            snprintf(value, len, "%s", g_set.tetra_follow ? "on" : "off");
             break;
         case MENU_BANK:
             *label = "Mem. bank";
@@ -464,13 +562,20 @@ static void menu_change(int item, int dir) {
             g_set.zoom = !g_set.zoom;
             break;
         case MENU_MODE:
-            g_set.mode = (demod_mode_t)wrap((int)g_set.mode + dir, MODE_COUNT);
+            mode_set(true);  // choose from the list instead of stepping through it
             break;
         case MENU_DMR_SLOT:
             g_set.dmr_slot = wrap(g_set.dmr_slot + dir, DMR_SLOTS + 1);
             break;
         case MENU_TETRA_SLOT:
             g_set.tetra_slot = wrap(g_set.tetra_slot + dir, TETRA_SLOTS + 1);
+            break;
+        case MENU_TETRA_FOLLOW:
+            g_set.tetra_follow = !g_set.tetra_follow;
+            if (!g_set.tetra_follow) {
+                follow_cancel(&follow_state);
+                follow_publish();
+            }
             break;
         case MENU_BANK:
             g_mem_bank = wrap(g_mem_bank + dir, MEM_BANKS);
@@ -490,14 +595,47 @@ static void menu_change(int item, int dir) {
     settings_mark_dirty();
 }
 
+static void help_scroll_by(int dir) {
+    int max = ui_help_max_scroll();
+    int v   = g_help_scroll + dir;
+    if (v < 0) v = 0;
+    if (v > max) v = max;
+    g_help_scroll = v;
+}
+
 static void help_set(bool open) {
     g_help_open = open;
     if (open) {
+        g_help_scroll  = 0;
+        g_msgs_open    = false;
+        g_calls_open   = false;
+        g_mem_ui       = MEM_UI_IDLE;
+        g_menu_open    = false;
+        g_mode_open    = false;
+        g_notice_until = 0;
+    }
+}
+
+// Fn+F5: the calls heard since the app started, in the same place as the messages.
+static void calls_set(bool open) {
+    g_calls_open = open;
+    if (open) {
+        g_calls_scroll = 0;
+        g_help_open    = false;
         g_msgs_open    = false;
         g_mem_ui       = MEM_UI_IDLE;
         g_menu_open    = false;
+        g_mode_open    = false;
         g_notice_until = 0;
     }
+}
+
+static void calls_scroll_by(int dir) {
+    int n = calllog_count();
+    int v = g_calls_scroll + dir;
+    if (v > n - 1) v = n - 1;
+    if (v < 0) v = 0;
+    g_calls_scroll = v;
 }
 
 // F5: the list of received messages, in the place of the spectrum like the key list.
@@ -505,9 +643,11 @@ static void msgs_set(bool open) {
     g_msgs_open = open;
     if (open) {
         g_msgs_scroll  = 0;
+        g_calls_open   = false;
         g_help_open    = false;
         g_mem_ui       = MEM_UI_IDLE;
         g_menu_open    = false;
+        g_mode_open    = false;
         g_notice_until = 0;
     }
 }
@@ -524,10 +664,30 @@ static void menu_set(bool open) {
     g_menu_open = open;
     if (open) {
         g_mem_ui        = MEM_UI_IDLE;
+        g_mode_open     = false;
+        g_calls_open    = false;
         g_sq_adjust     = false;
         ui_entry_active = false;
         ui_entry[0]     = 0;
         g_notice_until  = 0;
+    }
+}
+
+// TAB: the list of demodulation modes, over the middle of the screen. With the modes growing
+// (APRS and the rest are coming), stepping through them one by one is not a way to choose.
+static void mode_set(bool open) {
+    g_mode_open = open;
+    if (open) {
+        g_mode_sel     = g_set.mode;
+        g_help_open    = false;
+        g_msgs_open    = false;
+        g_calls_open   = false;
+        g_mem_ui       = MEM_UI_IDLE;
+        g_menu_open    = false;
+        g_sq_adjust    = false;
+        ui_entry_active = false;
+        ui_entry[0]     = 0;
+        g_notice_until = 0;
     }
 }
 
@@ -550,6 +710,8 @@ static void tune_step(int dir) {
 static void on_char(char c) {
     g_help_open = false;  // the key list goes away with the next key, which does what it always does
     g_msgs_open = false;  // ... and so does the message list
+    g_calls_open = false;  // ... and the call history
+    g_mode_open = false;  // ... and the mode picker
     if (g_mem_ui != MEM_UI_IDLE) {
         mem_char(c);
         return;
@@ -610,6 +772,10 @@ static void on_char(char c) {
         case 'T':
             app_set_mode(MODE_TETRA);
             break;
+        case 'p':
+        case 'P':
+            app_set_mode(MODE_APRS);
+            break;
         case '+':
         case '=':
             if (g_sq_adjust) squelch_step(1);
@@ -658,7 +824,8 @@ static void hold_start(int key) {
 // LEFT / RIGHT, pressed or repeating: the selected setting while the menu is open, else the frequency.
 static void left_right(int key) {
     int dir = key == BSP_INPUT_NAVIGATION_KEY_RIGHT ? 1 : -1;
-    if (g_menu_open) menu_change(g_menu_sel, dir);
+    if (g_mode_open) g_mode_sel = wrap(g_mode_sel + dir, MODE_COUNT);
+    else if (g_menu_open) menu_change(g_menu_sel, dir);
     else tune_step(dir);
 }
 
@@ -680,6 +847,12 @@ static void on_nav(int key, uint32_t mods, bool down) {
     int tab_dir = (mods & (BSP_INPUT_MODIFIER_FUNCTION | BSP_INPUT_MODIFIER_SHIFT)) ? -1 : 1;
     if (g_help_open) {
         switch (key) {
+            case BSP_INPUT_NAVIGATION_KEY_UP:
+                help_scroll_by(-1);
+                return;
+            case BSP_INPUT_NAVIGATION_KEY_DOWN:
+                help_scroll_by(1);
+                return;
             case BSP_INPUT_NAVIGATION_KEY_F4:
             case BSP_INPUT_NAVIGATION_KEY_ESC:
             case BSP_INPUT_NAVIGATION_KEY_BACKSPACE:
@@ -693,6 +866,30 @@ static void on_nav(int key, uint32_t mods, bool down) {
                 break;  // work as always, the list stays
             default:
                 help_set(false);  // and the key does what it normally does
+                break;
+        }
+    }
+    if (g_calls_open) {
+        switch (key) {
+            case BSP_INPUT_NAVIGATION_KEY_UP:
+                calls_scroll_by(-1);
+                return;
+            case BSP_INPUT_NAVIGATION_KEY_DOWN:
+                calls_scroll_by(1);
+                return;
+            case BSP_INPUT_NAVIGATION_KEY_F5:
+            case BSP_INPUT_NAVIGATION_KEY_ESC:
+            case BSP_INPUT_NAVIGATION_KEY_BACKSPACE:
+            case BSP_INPUT_NAVIGATION_KEY_RETURN:
+                calls_set(false);
+                return;
+            case BSP_INPUT_NAVIGATION_KEY_F1:
+            case BSP_INPUT_NAVIGATION_KEY_F6:
+            case BSP_INPUT_NAVIGATION_KEY_VOLUME_UP:
+            case BSP_INPUT_NAVIGATION_KEY_VOLUME_DOWN:
+                break;  // work as always, the list stays
+            default:
+                calls_set(false);  // and the key does what it normally does
                 break;
         }
     }
@@ -717,6 +914,34 @@ static void on_nav(int key, uint32_t mods, bool down) {
                 break;  // work as always, the list stays
             default:
                 msgs_set(false);  // and the key does what it normally does
+                break;
+        }
+    }
+    if (g_mode_open) {
+        switch (key) {
+            case BSP_INPUT_NAVIGATION_KEY_UP:
+            case BSP_INPUT_NAVIGATION_KEY_LEFT:
+                g_mode_sel = wrap(g_mode_sel - 1, MODE_COUNT);
+                return;
+            case BSP_INPUT_NAVIGATION_KEY_DOWN:
+            case BSP_INPUT_NAVIGATION_KEY_RIGHT:
+                g_mode_sel = wrap(g_mode_sel + 1, MODE_COUNT);
+                return;
+            case BSP_INPUT_NAVIGATION_KEY_RETURN:
+                app_set_mode((demod_mode_t)g_mode_sel);
+                return;
+            case BSP_INPUT_NAVIGATION_KEY_TAB:
+            case BSP_INPUT_NAVIGATION_KEY_ESC:
+            case BSP_INPUT_NAVIGATION_KEY_BACKSPACE:
+                g_mode_open = false;
+                return;
+            case BSP_INPUT_NAVIGATION_KEY_F1:
+            case BSP_INPUT_NAVIGATION_KEY_F6:
+            case BSP_INPUT_NAVIGATION_KEY_VOLUME_UP:
+            case BSP_INPUT_NAVIGATION_KEY_VOLUME_DOWN:
+                break;  // work as always, the picker stays
+            default:
+                g_mode_open = false;  // and the key does what it normally does
                 break;
         }
     }
@@ -752,8 +977,11 @@ static void on_nav(int key, uint32_t mods, bool down) {
             case BSP_INPUT_NAVIGATION_KEY_F2:
             case BSP_INPUT_NAVIGATION_KEY_ESC:
             case BSP_INPUT_NAVIGATION_KEY_BACKSPACE:
-            case BSP_INPUT_NAVIGATION_KEY_RETURN:
                 menu_set(false);
+                return;
+            case BSP_INPUT_NAVIGATION_KEY_RETURN:
+                if (g_menu_sel == MENU_MODE) mode_set(true);  // the Mode row is a submenu
+                else menu_set(false);
                 return;
             default:
                 break;  // LEFT / RIGHT change the setting; the other keys work as always, the menu stays
@@ -773,7 +1001,8 @@ static void on_nav(int key, uint32_t mods, bool down) {
             help_set(true);
             break;
         case BSP_INPUT_NAVIGATION_KEY_F5:
-            msgs_set(true);
+            if (mods & BSP_INPUT_MODIFIER_FUNCTION) calls_set(true);
+            else msgs_set(true);
             break;
         case BSP_INPUT_NAVIGATION_KEY_F6:
             if (mods & BSP_INPUT_MODIFIER_FUNCTION) shot_save();
@@ -793,13 +1022,20 @@ static void on_nav(int key, uint32_t mods, bool down) {
             settings_mark_dirty();
             break;
         case BSP_INPUT_NAVIGATION_KEY_TAB:
-            app_set_mode((demod_mode_t)wrap((int)g_set.mode + tab_dir, MODE_COUNT));
+            mode_set(true);
             break;
         case BSP_INPUT_NAVIGATION_KEY_RETURN:
             if (ui_entry_active) entry_commit();
             else squelch_adjust_set(false);
             break;
         case BSP_INPUT_NAVIGATION_KEY_ESC:
+            if (follow_state.active && follow_state.home_hz) {
+                const uint32_t home = follow_state.home_hz;
+                follow_cancel(&follow_state);
+                follow_move(FOLLOW_RETURN, home);
+                follow_publish();
+                break;
+            }
             if (!ui_entry_active) squelch_adjust_set(false);
             ui_entry_active = false;
             ui_entry[0]     = 0;
@@ -829,7 +1065,11 @@ static void handle_input(void) {
         } else if (event.type == INPUT_EVENT_TYPE_KEYBOARD) {
             // Control characters also arrive as navigation events; only take printable ones here.
             char c = event.args_keyboard.ascii;
-            if (c >= 0x20 && c < 0x7f) on_char(c);
+            if (c >= 0x20 && c < 0x7f) {
+                if ((event.args_keyboard.modifiers & BSP_INPUT_MODIFIER_FUNCTION) && (c == 'u' || c == 'U'))
+                    app_tetra_ul_toggle();
+                else on_char(c);
+            }
         } else if (event.type == INPUT_EVENT_TYPE_ACTION && event.args_action.type == BSP_INPUT_ACTION_TYPE_AUDIO_JACK) {
             audio_apply_volume();  // speaker amplifier off with headphones, on without
         }
@@ -840,7 +1080,10 @@ static void handle_input(void) {
             if (inj.edge >= 0) on_nav(inj.nav_key, inj.mods, true);
             if (inj.edge <= 0) on_nav(inj.nav_key, inj.mods, false);
         } else if (inj.ascii >= 0x20 && inj.ascii < 0x7f) {
-            on_char(inj.ascii);
+            if ((inj.mods & BSP_INPUT_MODIFIER_FUNCTION) && (inj.ascii == 'u' || inj.ascii == 'U'))
+                app_tetra_ul_toggle();
+            else
+                on_char(inj.ascii);
         }
     }
     if (g_mem_ui != MEM_UI_IDLE && esp_timer_get_time() > mem_ui_until) g_mem_ui = MEM_UI_IDLE;
@@ -906,7 +1149,18 @@ void app_main(void) {
         bsp_device_restart_to_launcher();
         return;
     }
+    ESP_LOGI(TAG, "heap before dec_init: internal free %u, largest %u; DMA free %u, largest %u",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA));
     dec_init();
+    ESP_LOGI(TAG, "heap after dec_init: internal free %u, largest %u; DMA free %u, largest %u; PSRAM free %u",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
     radio_start();
     ESP_LOGI(TAG, "Tanmatsu SDR %s started", APP_VERSION);
 
@@ -914,6 +1168,7 @@ void app_main(void) {
     for (;;) {
         int64_t t0 = esp_timer_get_time();
         handle_input();
+        follow_poll_app();
         battery_update();
         ui_frame();
         leds_update();

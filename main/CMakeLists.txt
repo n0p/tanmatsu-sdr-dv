@@ -7,6 +7,11 @@ idf_component_register(
 		"audio.c"
 		"console.c"
 		"decoder.c"
+		"follow.c"
+		"aprs_app.c"
+		"wfm_app.c"
+		"calllog.c"
+		"digi_app.c"
 		"memory.c"
 		"ui.c"
 		"recfmt.c"
@@ -22,8 +27,18 @@ idf_component_register(
 		nvs_flash
 		badge-bsp
 		esp_rtl_sdr
+		aprs_rx
+		wfm_rds
+		nxdn_rx
+		p25_rx
+		dstar_rx
+		ysf_rx
+		dmr_vocoder
+		imbe_vocoder
+		dstar_vocoder
 		dmr_rx
 		tetra_rx
+		tetra_ul
 		tetra_codec
 		esp_timer
 		esp_driver_i2s

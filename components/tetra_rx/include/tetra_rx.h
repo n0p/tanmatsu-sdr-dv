@@ -29,6 +29,10 @@ extern "C" {
 #define TETRA_RX_SPEECH_FRAME_BITS 137
 #define TETRA_RX_TEXT_MAX 256
 
+/* Convert the 274 type-1 bits of a full-slot TCH/S block (class 0, class 1, class 2, each
+ * interleaved for the two frames) into two 137-bit frames in EN 300 395-2 codec order. */
+void tetra_acelp_type2_to_codec(const uint8_t* in, uint8_t* out);
+
 typedef struct tetra_rx tetra_rx_t;
 
 /* ---- time ------------------------------------------------------------- */
@@ -65,7 +69,8 @@ typedef enum {
 	TETRA_RX_EV_SIGNAL,   /* one MAC PDU / reassembled TM-SDU with upper layers */
 	TETRA_RX_EV_TRAFFIC,  /* channel-decoded TCH/S slot */
 	TETRA_RX_EV_BLOCK,    /* raw type-1 block (only with TETRA_RX_FLAG_BLOCK_EVENTS) */
-	TETRA_RX_EV_BURST     /* demodulated slot (only with TETRA_RX_FLAG_BURST_EVENTS) */
+	TETRA_RX_EV_BURST,    /* demodulated slot (only with TETRA_RX_FLAG_BURST_EVENTS) */
+	TETRA_RX_EV_NEIGHBOURS /* D-NWRK-BROADCAST parsed, neighbour list replaced */
 } tetra_rx_event_type_t;
 
 typedef struct {
@@ -347,6 +352,90 @@ typedef struct {
 	const int8_t *soft;     /* positive = 0, negative = 1 */
 } tetra_rx_ev_burst_t;
 
+/* ---- neighbour cells: D-NWRK-BROADCAST (EN 300 392-2 18.4.1.4.1) ------ */
+
+/* One broadcast carries at most 7 neighbours: the "number of CA neighbour
+ * cells" field is 3 bits wide (Table 18.2). */
+#define TETRA_RX_NEIGHBOURS_MAX 7
+
+/* tetra_rx_neighbour_t.fields: which optional elements the advertising cell
+ * sent (Table 18.64). Where the table defines a default the record already
+ * carries the serving cell's value (freq_band/freq_offset and, from SYSINFO,
+ * mcc/mnc/location_area/ms_txpwr_max_cell/rxlev_access_min); the elements
+ * without a default stay 0. */
+#define TETRA_RX_NWRK_F_EXT           (1u << 0) /* main carrier extension present */
+#define TETRA_RX_NWRK_F_MCC           (1u << 1)
+#define TETRA_RX_NWRK_F_MNC           (1u << 2)
+#define TETRA_RX_NWRK_F_LOCATION_AREA (1u << 3)
+#define TETRA_RX_NWRK_F_MS_TXPWR_MAX  (1u << 4)
+#define TETRA_RX_NWRK_F_RXLEV_MIN     (1u << 5)
+#define TETRA_RX_NWRK_F_SUBSCRIBER    (1u << 6)
+#define TETRA_RX_NWRK_F_BSD           (1u << 7) /* bs_service_details, TETRA_RX_BSD_* */
+#define TETRA_RX_NWRK_F_TIMESHARE     (1u << 8)
+#define TETRA_RX_NWRK_F_TDMA_OFFSET   (1u << 9)
+
+/* One neighbour cell of a D-NWRK-BROADCAST. The CA cell identifier is local
+ * to the advertising cell (18.4.1.4.1), so (dl_freq_hz, location_area) - or
+ * the identity read from the cell's own BSCH - identifies a cell, never the
+ * identifier alone. */
+typedef struct {
+	uint16_t fields;             /* TETRA_RX_NWRK_F_* */
+	uint8_t cell_id;             /* 5 bit CA cell identifier, local to the advertiser */
+	uint8_t reselect_types;      /* 2 bit, Table 18.22: 0 no forward registration */
+	uint8_t synchronised;        /* 1: synchronised to the serving cell (Table 18.68) */
+	uint8_t cell_load;           /* 2 bit, Table 18.35: 0 unknown, 1 low, 2 medium, 3 high */
+	uint16_t main_carrier;       /* 12 bit carrier number */
+	uint8_t freq_band;           /* 4 bit; serving cell's band when EXT is absent */
+	uint8_t freq_offset;         /* 2 bit; serving cell's offset when EXT is absent */
+	uint8_t duplex_spacing;      /* 3 bit index, 0 when no extension was sent */
+	uint8_t reverse_operation;   /* 1 bit, 0 when no extension was sent */
+	uint32_t dl_freq_hz;         /* main carrier downlink, 0 if the band is unknown */
+	uint16_t mcc;                /* 10 bit */
+	uint16_t mnc;                /* 14 bit */
+	uint16_t location_area;      /* 14 bit */
+	uint8_t ms_txpwr_max_cell;   /* 3 bit code, tetra_rx_ms_txpwr_dbm() */
+	uint8_t rxlev_access_min;    /* 4 bit code, tetra_rx_rxlev_dbm() */
+	uint16_t subscriber_class;   /* 16 bit */
+	uint16_t bs_service_details; /* 12 bit, TETRA_RX_BSD_* */
+	uint8_t timeshare_security;  /* 5 bit: timeshare cell / security parameters */
+	uint8_t tdma_frame_offset;   /* 6 bit: TDMA frame offset */
+} tetra_rx_neighbour_t;
+
+/* The neighbour list of the last D-NWRK-BROADCAST that parsed consistently.
+ * A broadcast replaces the whole list (that is what the standard says: the
+ * PDU carries a complete set, and a live network cycles several PDUs). */
+typedef struct {
+	uint8_t valid;                 /* 1: a broadcast was parsed since create/reset */
+	uint8_t count;                 /* entries in cell[] */
+	uint8_t cell_load;             /* 2 bit PDU level "cell load CA" */
+	/* the 16 bit "cell re-select parameters", one raw 4 bit field each, in
+	 * 2 dB steps (Table 18.38): slow above fast, fast threshold, slow
+	 * hysteresis, fast hysteresis */
+	uint8_t cell_reselect[4];
+	uint8_t have_network_time;
+	uint8_t network_time_year;     /* years since 2000 */
+	int8_t network_time_offset_q;  /* local offset in 15 min steps, negative west */
+	uint32_t network_time_utc_s;   /* 24 bit x 2 s, since 00:00 UTC on 1 January
+	                                  of network_time_year (not an epoch!) */
+	uint32_t updates;              /* accepted broadcasts since create/reset */
+	uint32_t discarded;            /* D-NWRK-BROADCASTs that failed the consistency
+	                                  check (truncated / overlong / not one) */
+	tetra_rx_neighbour_t cell[TETRA_RX_NEIGHBOURS_MAX];
+} tetra_rx_neighbours_t;
+
+typedef struct {
+	uint8_t num_cells;             /* neighbours advertised by this PDU */
+	uint8_t cell_load;             /* 2 bit PDU level "cell load CA" */
+	uint8_t cell_reselect[4];      /* raw 4 bit fields, 2 dB steps */
+	uint8_t have_network_time;
+	uint8_t network_time_year;
+	int8_t network_time_offset_q;
+	uint32_t network_time_utc_s;
+	/* num_cells entries, in PDU order; valid during the callback and equal
+	 * to the cached list (tetra_rx_get_neighbours()) */
+	const tetra_rx_neighbour_t *cell;
+} tetra_rx_ev_nwrk_t;
+
 typedef struct {
 	tetra_rx_event_type_t type;
 	tetra_rx_time_t time;   /* slot the event belongs to */
@@ -359,12 +448,14 @@ typedef struct {
 		tetra_rx_ev_traffic_t traffic;
 		tetra_rx_ev_block_t block;
 		tetra_rx_ev_burst_t burst;
+		tetra_rx_ev_nwrk_t nwrk;
 	} u;
 } tetra_rx_event_t;
 
 /* Called synchronously from tetra_rx_process_*(). Pointers inside the event
  * are only valid during the call. Do not call tetra_rx_* from the callback
- * except tetra_rx_get_status(). */
+ * except the const getters tetra_rx_get_status() and
+ * tetra_rx_get_neighbours(). */
 typedef void (*tetra_rx_event_cb_t)(void *user, const tetra_rx_event_t *ev);
 
 /* ---- configuration ---------------------------------------------------- */
@@ -460,6 +551,21 @@ void tetra_rx_process_cs16(tetra_rx_t *rx, const int16_t *iq, size_t n_complex);
  * process calls from the same task (the library does no locking: one receiver
  * must only be used from one task at a time). */
 void tetra_rx_get_status(const tetra_rx_t *rx, tetra_rx_status_t *st);
+
+/* Copy the neighbour list of the last D-NWRK-BROADCAST that parsed
+ * consistently (all of it, with the PDU level fields). Cleared by
+ * tetra_rx_reset(), like all other protocol state: a receiver that is retuned
+ * and reset forgets what the old cell advertised. Same task rule as
+ * tetra_rx_get_status(); also allowed from the event callback. */
+void tetra_rx_get_neighbours(const tetra_rx_t *rx, tetra_rx_neighbours_t *out);
+
+/* Level codes of the neighbour and SYSINFO elements, in dBm:
+ * RXLEV_ACCESS_MIN is -125 dBm + 5 dB per step (Table 21.65); the maximum MS
+ * transmit power is 15 dBm at code 1, 5 dB per step up to 45 dBm at code 7,
+ * code 0 reserved (Table 18.57). */
+#define TETRA_RX_DBM_UNKNOWN (-32768)
+int16_t tetra_rx_rxlev_dbm(uint8_t code);
+int16_t tetra_rx_ms_txpwr_dbm(uint8_t code);
 
 /* Copy the most recent differential symbols, the values the detector decides
  * on (matched filter, symbol timing, s[k] * conj(s[k-1])), as interleaved

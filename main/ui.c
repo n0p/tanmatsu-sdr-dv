@@ -18,6 +18,7 @@
 #include "bsp/display.h"
 #include "decoder.h"
 #include "esp_heap_caps.h"
+#include "mode_ext.h"
 #include "esp_lcd_mipi_dsi.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -84,8 +85,10 @@ static size_t    disp_h_res, disp_v_res;
 static bool      endian_big;
 
 static label_t lbl_top, lbl_scale, lbl_help, lbl_line[PANEL_N];
-static label_t lbl_keys;  // F4: the list of keys, over the spectrum and waterfall; made when first asked for
-static label_t lbl_msgs;  // F5: the received messages, in the same place
+static label_t lbl_keys;   // F4: the list of keys, over the spectrum and waterfall; made when first asked for
+static label_t lbl_msgs;   // F5: the received messages, in the same place
+static label_t lbl_calls;  // Fn+F5: the call history, in the same place
+static label_t lbl_modes;  // TAB: the mode picker, over the middle of the screen
 
 static cf32_t   fftbuf[DSP_FFT_MAX];
 static float    spec_db[LW];
@@ -168,6 +171,16 @@ static void label_paste(label_t* l, int fbi) {
         memcpy(col_ptr(fbp[fbi], l->x + lx, l->y + l->h - 1), src, run);
     }
     l->dirty &= (uint8_t)~(1u << fbi);
+}
+
+// Marks every cached label dirty. Needed when an overlay that covered them goes away: the raw
+// spectrum and waterfall are redrawn each frame, but a label that did not change is otherwise
+// left alone and the overlay would stay visible over it.
+static void labels_invalidate(void) {
+    lbl_top.dirty   = 3;
+    lbl_scale.dirty = 3;
+    lbl_help.dirty  = 3;
+    for (int i = 0; i < PANEL_N; i++) lbl_line[i].dirty = 3;
 }
 
 static void label_text(label_t* l, pax_col_t bg, pax_col_t fg, const pax_font_t* font, float size, float x, float y,
@@ -522,8 +535,8 @@ static void update_top(void) {
     else if (rs == REC_STARTING) snprintf(rec, sizeof(rec), "...");
     else if (rsec >= 3600) snprintf(rec, sizeof(rec), "%uh%02u", (unsigned)(rsec / 3600), (unsigned)(rsec / 60 % 60));
     else snprintf(rec, sizeof(rec), "%u:%02u", (unsigned)(rsec / 60), (unsigned)(rsec % 60));
-    snprintf(key, sizeof(key), "%s|%s|%s|%s|%s|%d|%d%s|%d", freq, mode_names[g_set.mode], gain, step, vol, (int)g_set.zoom,
-             (int)(rs != REC_IDLE), rec, bat);
+    snprintf(key, sizeof(key), "%s|%s|%s|%s|%s|%d|%d%s|%d|%d", freq, mode_names[g_set.mode], gain, step, vol,
+             (int)g_set.zoom, (int)(rs != REC_IDLE), rec, bat, (int)g_follow.active);
     if (!label_changed(&lbl_top, key)) return;
 
     // The columns are laid out for the widest text of each: a frequency entry of 11 characters
@@ -531,9 +544,10 @@ static void update_top(void) {
     // recording time at 669, "VOL 100" at 770 and "100%" starts at 771.
     pax_buf_t* b = &lbl_top.buf;
     pax_background(b, PAX_BAR_BG);
-    pax_draw_text(b, entry ? 0xffffe060 : 0xffffffff, pax_font_sky_mono, 27, 6, 1, freq);
+    pax_draw_text(b, entry ? 0xffffe060 : g_follow.active ? 0xffffc040 : 0xffffffff, pax_font_sky_mono, 27, 6, 1, freq);
     if (!entry) pax_draw_text(b, 0xff8090a0, pax_font_sky_mono, 18, 6 + 21 * (float)strlen(freq) + 6, 8, "MHz");
     pax_draw_text(b, 0xff60ff90, pax_font_sky_mono, 18, 300, 5, mode_names[g_set.mode]);
+    if (g_follow.active) pax_draw_text(b, 0xffffc040, pax_font_sky_mono, 9, 356, 3, "FLW");
     pax_draw_text(b, 0xffc0d0e0, pax_font_sky_mono, 18, 376, 5, gain);
     pax_draw_text(b, 0xff8090a0, pax_font_sky_mono, 9, 522, 3, "STEP");
     pax_draw_text(b, 0xffc0d0e0, pax_font_sky_mono, 9, 522, 14, step);
@@ -549,10 +563,11 @@ static void update_top(void) {
     label_done(&lbl_top);
 }
 
-#define HELP_KEYS    "</> tune  ^/v step  TAB mode  +/- gain  "
+#define HELP_KEYS    "</> tune  ^/v step  TAB modes  +/- gain  "
 #define HELP_FKEYS   "F2 settings  F3 memories  F4 keys  F5 messages  F6 record  F1 exit"
 #define HELP_ANALOG  HELP_KEYS "SPACE squelch  S level  " HELP_FKEYS
 #define HELP_DIGITAL HELP_KEYS "SPACE timeslot  " HELP_FKEYS
+#define HELP_OPENRTX HELP_KEYS "receive only, voice on AMBE/IMBE  " HELP_FKEYS
 
 // Bottom line: the keys, or what the keys do right now (memories, settings, squelch level), or a
 // short-lived notice.
@@ -564,10 +579,19 @@ void ui_help_text(char* text, size_t len, bool* highlight) {
                  mem == MEM_UI_SAVE ? "SAVE: 0-9 store the current frequency" : "0-9 load   S save");
     } else if (esp_timer_get_time() < g_notice_until) {
         snprintf(text, len, "%s", g_notice);
+    } else if (g_mode_open) {
+        snprintf(text, len, "MODE   UP/DOWN or </> choose   RETURN set   ESC or TAB close");
+    } else if (g_follow.active) {
+        uint32_t f = g_follow.target_hz, h = g_follow.home_hz;
+        snprintf(text, len, "TETRA FOLLOW %u.%06u MHz (call %u)   any tune cancels   ESC back to %u.%06u MHz",
+                 (unsigned)(f / 1000000), (unsigned)(f % 1000000), (unsigned)g_follow.call_id, (unsigned)(h / 1000000),
+                 (unsigned)(h % 1000000));
     } else if (g_menu_open) {
         snprintf(text, len, "SETTINGS   ^/v select   </> or +/- change   F2 or ESC close");
     } else if (g_help_open) {
-        snprintf(text, len, "KEYS   F4 or ESC close   (any other key closes the list and does its job)");
+        snprintf(text, len, "KEYS   UP/DOWN scroll   F4 or ESC close   (any other key closes the list and does its job)");
+    } else if (g_calls_open) {
+        snprintf(text, len, "CALLS   ^/v scroll   Fn+F5 or ESC close   (any other key closes the list and does its job)");
     } else if (g_msgs_open) {
         snprintf(text, len, "MESSAGES   ^/v scroll   F5 or ESC close   (any other key closes the list and does its job)");
     } else if (g_sq_adjust && g_set.squelch_db > -120) {
@@ -576,7 +600,11 @@ void ui_help_text(char* text, size_t len, bool* highlight) {
     } else if (g_sq_adjust) {
         snprintf(text, len, "SQUELCH off   + / - or SPACE switch it on   S or ESC done (+ / - gain again)");
     } else {
-        snprintf(text, len, "%s", mode_is_digital(g_set.mode) ? HELP_DIGITAL : HELP_ANALOG);
+        if (mode_is_digi_port(g_set.mode)) {
+            snprintf(text, len, "%s", HELP_OPENRTX);
+        } else {
+            snprintf(text, len, "%s", mode_is_digital(g_set.mode) ? HELP_DIGITAL : HELP_ANALOG);
+        }
         *highlight = false;
     }
 }
@@ -708,6 +736,54 @@ static void update_panel(void) {
     }
 }
 
+// ---- mode picker (TAB) ----------------------------------------------------------------------------
+
+#define MODE_W   320
+#define MODE_X   ((LW - MODE_W) / 2)
+#define MODE_Y   80
+#define MODE_ROW 24
+#define MODE_TOP 38
+#define MODE_H   (MODE_TOP + MODE_COUNT * MODE_ROW + 26)
+
+// The list covers the spectrum, which is redrawn every frame, so the caller pastes it every frame;
+// it is only rendered again when the selection changes.
+static bool modes_page(void) {
+    static bool ready = false, failed = false;
+    if (!ready) {
+        if (failed || !label_init(&lbl_modes, MODE_X, MODE_Y, MODE_W, MODE_H)) {
+            if (!failed) app_notice("No memory for the mode picker");
+            failed      = true;
+            g_mode_open = false;
+            return false;
+        }
+        ready = true;
+    }
+    char key[24];
+    snprintf(key, sizeof(key), "%d|%d", (int)g_mode_sel, (int)g_set.mode);
+    if (!label_changed(&lbl_modes, key)) return true;
+
+    pax_buf_t* b = &lbl_modes.buf;
+    pax_simple_rect(b, 0xff3a6a9a, 0, 0, MODE_W, MODE_H);
+    pax_simple_rect(b, 0xff0a121c, 2, 2, MODE_W - 4, MODE_H - 4);
+    pax_draw_text(b, 0xff60ff90, pax_font_saira_condensed, 20, 12, 7, "MODE");
+    pax_draw_text(b, 0xff8fa4b8, pax_font_sky_mono, 12, MODE_W - 136, 11, "UP/DOWN choose");
+    pax_simple_rect(b, 0xff2a3a4c, 8, 34, MODE_W - 16, 1);
+    for (int i = 0; i < MODE_COUNT; i++) {
+        float y  = (float)(MODE_TOP + i * MODE_ROW);
+        bool  on = i == g_mode_sel;
+        if (on) pax_simple_rect(b, 0xff1d4a78, 8, y - 2, MODE_W - 16, MODE_ROW - 2);
+        char num[8];
+        snprintf(num, sizeof(num), "%d", i + 1);
+        pax_draw_text(b, on ? 0xffffe060 : 0xff6a8098, pax_font_sky_mono, 14, 14, y + 3, num);
+        pax_draw_text(b, on ? 0xffffffff : 0xffc8d8e8, pax_font_saira_condensed, 20, 40, y, mode_names[i]);
+        if (i == g_set.mode) pax_draw_text(b, 0xff60ff90, pax_font_sky_mono, 12, MODE_W - 44, y + 5, "now");
+    }
+    pax_simple_rect(b, 0xff2a3a4c, 8, MODE_H - 27, MODE_W - 16, 1);
+    pax_draw_text(b, 0xff8fa4b8, pax_font_sky_mono, 12, 12, MODE_H - 21, "RETURN set   ESC or TAB close");
+    label_done(&lbl_modes);
+    return true;
+}
+
 // ---- key list (F4) -------------------------------------------------------------------------------
 
 typedef struct {
@@ -719,8 +795,8 @@ static const key_row_t KEYS_LEFT[] = {
     {"LEFT / RIGHT", "tune one step, hold to keep going"},
     {"UP / DOWN", "tuning step larger / smaller"},
     {"0-9 .", "type a frequency in MHz, RETURN tunes"},
-    {"TAB", "next mode,  Fn+TAB previous mode"},
-    {"N A L U W D T", "NFM AM LSB USB WFM DMR TETRA"},
+    {"TAB", "mode picker: UP/DOWN, RETURN sets"},
+    {"N A L U W D T P", "direct shortcuts to the modes"},
     {"+ / -", "RF gain"},
     {"G", "automatic gain on / off"},
     {"Z", "spectrum span wide / narrow"},
@@ -740,6 +816,7 @@ static const key_row_t KEYS_RIGHT[] = {
     {"", "TAB / Fn+TAB next / previous bank"},
     {"F4  circle", "this list"},
     {"F5  trilobe", "received messages, UP / DOWN scroll"},
+    {"Fn+F5", "call history (DMR / TETRA), UP / DOWN scroll"},
     {"F6  rhombus", "record what is heard to the SD card,"},
     {"", "F6 again stops; format: see settings"},
     {"Fn+F6", "screenshot to the SD card"},
@@ -747,36 +824,68 @@ static const key_row_t KEYS_RIGHT[] = {
     {"ESC", "closes settings, memories and lists"},
 };
 
-#define KEYS_Y0 SPEC_Y0
-#define KEYS_H  (PANEL_Y - SPEC_Y0)
+#define KEYS_Y0      SPEC_Y0
+#define KEYS_H       (PANEL_Y - SPEC_Y0)
+#define KEYS_HEADER 30
+#define KEYS_FOOTER 20
+#define KEYS_ROWS   ((KEYS_H - KEYS_HEADER - KEYS_FOOTER) / LINE_H)
 
-static void keys_column(pax_buf_t* b, float x, float text_x, const key_row_t* rows, int n) {
-    for (int i = 0; i < n; i++) {
-        float y = 30.0f + (float)(i * LINE_H);
-        pax_draw_text(b, 0xffffe060, pax_font_saira_condensed, 18, x, y, rows[i].key);
-        pax_draw_text(b, 0xffe8eef4, pax_font_saira_condensed, 18, text_x, y, rows[i].text);
+#define KEYS_LEFT_N  ((int)(sizeof(KEYS_LEFT) / sizeof(KEYS_LEFT[0])))
+#define KEYS_RIGHT_N ((int)(sizeof(KEYS_RIGHT) / sizeof(KEYS_RIGHT[0])))
+
+static int keys_row_count(void) {
+    return KEYS_LEFT_N > KEYS_RIGHT_N ? KEYS_LEFT_N : KEYS_RIGHT_N;
+}
+
+int ui_help_max_scroll(void) {
+    int max = keys_row_count() - KEYS_ROWS;
+    return max > 0 ? max : 0;
+}
+
+static void keys_column(pax_buf_t* b, float x, float text_x, const key_row_t* rows, int n, int scroll) {
+    for (int i = 0; i < KEYS_ROWS && i + scroll < n; i++) {
+        const key_row_t* row = &rows[i + scroll];
+        float            y   = (float)KEYS_HEADER + (float)(i * LINE_H);
+        pax_draw_text(b, 0xffffe060, pax_font_saira_condensed, 18, x, y, row->key);
+        pax_draw_text(b, 0xffe8eef4, pax_font_saira_condensed, 18, text_x, y, row->text);
     }
 }
 
-// True when the list can be shown.
+// True when the list can be shown. Redrawn only when the visible rows change.
 static bool keys_page(void) {
     static bool ready = false, failed = false;
-    if (ready) return true;
-    if (failed || !label_init(&lbl_keys, 0, KEYS_Y0, LW, KEYS_H)) {
-        if (!failed) app_notice("No memory for the key list");
-        failed      = true;
-        g_help_open = false;
-        return false;
+    if (!ready) {
+        if (failed || !label_init(&lbl_keys, 0, KEYS_Y0, LW, KEYS_H)) {
+            if (!failed) app_notice("No memory for the key list");
+            failed      = true;
+            g_help_open = false;
+            return false;
+        }
+        ready = true;
     }
+    int max    = ui_help_max_scroll();
+    int scroll = g_help_scroll;
+    if (scroll < 0) scroll = 0;
+    if (scroll > max) scroll = max;
+    char key[24];
+    snprintf(key, sizeof(key), "%d", scroll);
+    if (!label_changed(&lbl_keys, key)) return true;
+
     pax_buf_t* b = &lbl_keys.buf;
     pax_background(b, 0xff0a1018);
     pax_draw_text(b, 0xff60ff90, pax_font_saira_condensed, 18, 10, 4, "KEYS");
     pax_draw_text(b, 0xff8fa4b8, pax_font_saira_condensed, 18, 124, 4, "Tanmatsu SDR " APP_VERSION);
+    pax_draw_text(b, 0xff8fa4b8, pax_font_sky_mono, 12, LW - 112, 11, "UP/DOWN scroll");
     pax_draw_rect(b, 0xff2a3a4c, 6, 26, LW - 12, 1);
-    keys_column(b, 10, 124, KEYS_LEFT, (int)(sizeof(KEYS_LEFT) / sizeof(KEYS_LEFT[0])));
-    keys_column(b, 402, 498, KEYS_RIGHT, (int)(sizeof(KEYS_RIGHT) / sizeof(KEYS_RIGHT[0])));
+    keys_column(b, 10, 124, KEYS_LEFT, KEYS_LEFT_N, scroll);
+    keys_column(b, 402, 498, KEYS_RIGHT, KEYS_RIGHT_N, scroll);
+    pax_draw_rect(b, 0xff2a3a4c, 6, KEYS_H - 23, LW - 12, 1);
+    char footer[80];
+    int  last = scroll + KEYS_ROWS;
+    if (last > keys_row_count()) last = keys_row_count();
+    snprintf(footer, sizeof(footer), "UP/DOWN scroll   rows %d-%d of %d", scroll + 1, last, keys_row_count());
+    pax_draw_text(b, 0xff8fa4b8, pax_font_sky_mono, 12, 12, KEYS_H - 17, footer);
     label_done(&lbl_keys);
-    ready = true;
     return true;
 }
 
@@ -939,6 +1048,61 @@ static bool msgs_page(void) {
     return true;
 }
 
+// ---- call history (Fn+F5) ------------------------------------------------------------------------
+
+// True when the list can be shown. Redrawn only when what it shows has changed.
+static bool calls_page(void) {
+    static bool ready = false, failed = false;
+    if (!ready) {
+        if (failed || !label_init(&lbl_calls, 0, KEYS_Y0, LW, KEYS_H)) {
+            if (!failed) app_notice("No memory for the call history");
+            failed       = true;
+            g_calls_open = false;
+            return false;
+        }
+        ready = true;
+    }
+    int           count  = calllog_count();
+    int           scroll = g_calls_scroll;
+    calllog_entry_t newest = {0};
+    (void)calllog_get(0, &newest);
+    char key[160];
+    snprintf(key, sizeof(key), "%d|%d|%u|%u|%lld|%u|%s", count, scroll, (unsigned)newest.call_id,
+             (unsigned)newest.dst, (long long)newest.end_us, (unsigned)newest.freq_hz, newest.name);
+    if (!label_changed(&lbl_calls, key)) return true;
+
+    pax_buf_t* b = &lbl_calls.buf;
+    char       line[200];
+    pax_background(b, 0xff0a1018);
+    pax_draw_text(b, 0xff60ff90, pax_font_saira_condensed, 18, 10, 4, "CALLS");
+    if (count > 1) {
+        snprintf(line, sizeof(line), "%d recorded, newest first, from no. %d", count, scroll + 1);
+    } else {
+        snprintf(line, sizeof(line), "%d recorded", count);
+    }
+    pax_draw_text(b, 0xff8fa4b8, pax_font_saira_condensed, 18, 90, 4, line);
+    pax_draw_rect(b, 0xff2a3a4c, 6, 26, LW - 12, 1);
+
+    if (count == 0) {
+        pax_draw_text(b, 0xffe8eef4, pax_font_saira_condensed, 18, 10, 30, "No calls decoded yet.");
+        pax_draw_text(b, 0xff8fa4b8, pax_font_saira_condensed, 18, 10, 30 + 2 * LINE_H,
+                      "DMR and TETRA call set-ups are recorded here as they are decoded:");
+        pax_draw_text(b, 0xff8fa4b8, pax_font_saira_condensed, 18, 10, 30 + 3 * LINE_H,
+                      "time, system, caller > callee, call id and duration.");
+        label_done(&lbl_calls);
+        return true;
+    }
+
+    for (int i = scroll, row = 0; row < MSG_ROWS && calllog_get(i, &newest); i++, row++) {
+        calllog_format(&newest, line, sizeof(line));
+        uint32_t colour = newest.sys == CALLLOG_TETRA ? 0xffffc040 : 0xff60ff90;
+        if (newest.emergency) colour = 0xffff6060;
+        pax_draw_text(b, colour, pax_font_saira_condensed, 18, 10, 30.0f + (float)(row * LINE_H), line);
+    }
+    label_done(&lbl_calls);
+    return true;
+}
+
 // ---- widget --------------------------------------------------------------------------------------
 
 static void draw_widget(uint8_t* base) {
@@ -1010,9 +1174,16 @@ static void draw_widget(uint8_t* base) {
 // ---- frame ---------------------------------------------------------------------------------------
 
 void ui_frame(void) {
-    static int64_t last_frame = 0;
-    static float   acc        = 0.0f;
-    static int     count      = 0;
+    static int64_t last_frame    = 0;
+    static float   acc           = 0.0f;
+    static int     count         = 0;
+    static bool    mode_was_open = false;
+
+    // The mode picker lies over the labels as well as over the spectrum. When it closes, the
+    // spectrum and waterfall redraw themselves, but the cached labels have to be pasted again or
+    // the part of the picker that covered them stays on screen.
+    if (mode_was_open && !g_mode_open) labels_invalidate();
+    mode_was_open = g_mode_open;
 
     spectrum_update();
     band_update();
@@ -1024,7 +1195,9 @@ void ui_frame(void) {
     // The key list or the message list takes the place of the spectrum, the scale and the
     // waterfall, which go on being computed underneath.
     static label_t* page_shown = NULL;
-    label_t*        page       = g_help_open && keys_page() ? &lbl_keys : (g_msgs_open && msgs_page() ? &lbl_msgs : NULL);
+    label_t*        page       = g_help_open && keys_page() ? &lbl_keys
+                                : g_calls_open && calls_page() ? &lbl_calls
+                                : g_msgs_open && msgs_page() ? &lbl_msgs : NULL;
     if (page != page_shown) {
         page_shown      = page;
         if (page) page->dirty = 3;
@@ -1043,6 +1216,10 @@ void ui_frame(void) {
     label_paste(&lbl_top, fb_cur);
     label_paste(&lbl_help, fb_cur);
     for (int i = 0; i < PANEL_N; i++) label_paste(&lbl_line[i], fb_cur);
+    if (g_mode_open && modes_page()) {
+        lbl_modes.dirty = 3;  // it lies over the spectrum, which is redrawn every frame
+        label_paste(&lbl_modes, fb_cur);
+    }
 
     if (g_shot_req && g_shot_buf) {
         memcpy(g_shot_buf, base, g_shot_size);

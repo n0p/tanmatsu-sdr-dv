@@ -16,13 +16,13 @@
 
 static const char TAG[] = "audio";
 
-#define RING_LEN   16384  // samples, power of two (341 ms at 48 kHz)
+#define RING_LEN   16384  // stereo frames, power of two (341 ms at 48 kHz)
 #define RING_MASK  (RING_LEN - 1)
 #define CHUNK      480   // 10 ms
 #define START_FILL 2400  // buffer 50 ms before starting playback
 
-static int16_t*          ring;  // in PSRAM: internal RAM is needed for the USB transfer buffers
-static volatile uint32_t ring_wr, ring_rd;
+static int16_t*          ring;  // interleaved L,R in PSRAM: internal RAM is needed for USB buffers
+static volatile uint32_t ring_wr, ring_rd;  // in frames
 static i2s_chan_handle_t i2s;
 static volatile bool     audible;
 static audio_stats_t     stats;
@@ -46,7 +46,32 @@ void audio_push(const int16_t* mono, int n) {
         n = (int)room;
         stats.overflows++;
     }
-    for (int i = 0; i < n; i++) ring[(wr + (uint32_t)i) & RING_MASK] = mono[i];
+    for (int i = 0; i < n; i++) {
+        uint32_t at     = 2u * ((wr + (uint32_t)i) & RING_MASK);
+        ring[at]        = mono[i];
+        ring[at + 1]    = mono[i];
+    }
+    ring_wr = wr + (uint32_t)n;
+}
+
+void audio_push_stereo(const int16_t* interleaved, int n) {
+    if (ring == NULL || interleaved == NULL) return;
+    uint32_t wr   = ring_wr;
+    uint32_t room = RING_LEN - (wr - ring_rd);
+    if (playing && RING_LEN - room < low_water) low_water = RING_LEN - room;
+    if (starved) {
+        if (esp_timer_get_time() - starved_us < 120000) stats.gaps++;
+        starved = false;
+    }
+    if ((uint32_t)n > room) {
+        n = (int)room;
+        stats.overflows++;
+    }
+    for (int i = 0; i < n; i++) {
+        uint32_t at        = 2u * ((wr + (uint32_t)i) & RING_MASK);
+        ring[at]           = interleaved[2 * i];
+        ring[at + 1]       = interleaved[2 * i + 1];
+    }
     ring_wr = wr + (uint32_t)n;
 }
 
@@ -111,9 +136,11 @@ static void audio_task(void* arg) {
         if (playing) {
             uint32_t rd = ring_rd;
             for (int i = 0; i < CHUNK; i++) {
-                int16_t s         = audible ? ring[(rd + (uint32_t)i) & RING_MASK] : 0;
-                stereo[2 * i]     = s;
-                stereo[2 * i + 1] = s;
+                uint32_t at       = 2u * ((rd + (uint32_t)i) & RING_MASK);
+                int16_t  l        = audible ? ring[at] : 0;
+                int16_t  r        = audible ? ring[at + 1] : 0;
+                stereo[2 * i]     = l;
+                stereo[2 * i + 1] = r;
             }
             ring_rd = rd + CHUNK;
             stats.chunks_audio++;
@@ -137,8 +164,8 @@ void audio_init(void) {
     bsp_audio_set_volume(0.0f);
     bsp_audio_set_amplifier(false);
     audible = false;
-    ring    = heap_caps_calloc(RING_LEN, sizeof(int16_t), MALLOC_CAP_SPIRAM);
-    if (ring == NULL) ring = heap_caps_calloc(RING_LEN, sizeof(int16_t), MALLOC_CAP_DEFAULT);
+    ring    = heap_caps_calloc(RING_LEN * 2, sizeof(int16_t), MALLOC_CAP_SPIRAM);
+    if (ring == NULL) ring = heap_caps_calloc(RING_LEN * 2, sizeof(int16_t), MALLOC_CAP_DEFAULT);
     if (ring == NULL) ESP_LOGE(TAG, "no memory for the audio buffer");
 
     esp_err_t err = bsp_audio_get_i2s_handle(&i2s);

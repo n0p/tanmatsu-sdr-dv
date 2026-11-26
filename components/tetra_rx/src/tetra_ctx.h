@@ -144,6 +144,9 @@ struct tetra_rx {
 
 	struct tetra_fragslot frag[4];
 
+	/* neighbour list of the last D-NWRK-BROADCAST (tetra_nwrk.c) */
+	tetra_rx_neighbours_t nwrk;
+
 	tetra_rx_status_t st;
 	tetra_rx_event_t ev;        /* event scratch (kept off the stack) */
 };
@@ -187,6 +190,14 @@ uint8_t tetra_umac_traffic_enc(const struct tetra_rx *rx);
 
 /* tetra_cmce.c */
 void tetra_cmce_parse(tetra_rx_cmce_t *c, const uint8_t *bits, unsigned int len);
+
+/* tetra_nwrk.c */
+/* Parse the TL-SDU of a D-NWRK-BROADCAST (bits start at the protocol
+ * discriminator, one bit per byte). On a consistent parse the cached
+ * neighbour list is replaced, TETRA_RX_EV_NEIGHBOURS is emitted and 1 is
+ * returned; anything that is not a complete, exactly consumed broadcast
+ * returns 0 and leaves the cache alone (rx->nwrk.discarded is counted). */
+int tetra_mle_nwrk_parse(struct tetra_rx *rx, const uint8_t *bits, unsigned int n_bits);
 
 /* tetra_tch.c */
 /* type4: descrambled soft bits (432 for a full slot, 216 = block 2 of a slot

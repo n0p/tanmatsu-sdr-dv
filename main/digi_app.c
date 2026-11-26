@@ -1,0 +1,585 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Glue for the OpenRTX-derived digital receivers. See digi_app.h.
+
+#include "digi_app.h"
+
+#include "decoder.h"
+#include "dstar_rx.h"
+#include "dstar_vocoder.h"
+#include "dmr_vocoder.h"
+#include "imbe_vocoder.h"
+#include "nxdn_rx.h"
+#include "p25_rx.h"
+#include "ysf_rx.h"
+
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+
+#include <stdio.h>
+#include <string.h>
+
+static const char* TAG = "digi";
+
+typedef struct {
+    bool available;
+    bool synced;
+    char line[MODE_PANEL_LINES][MODE_PANEL_LEN];
+} digi_snap_t;
+
+static SemaphoreHandle_t lock;
+static demod_mode_t      active = MODE_COUNT;
+static void*             rx;
+
+static digi_snap_t snap;
+
+// The last frame of each receiver, copied in its callback. Only the DSP task writes these; the
+// panel gets the formatted snapshot instead.
+static nxdn_frame_t      nxdn_last;
+static ysf_frame_t       ysf_last;
+static dstar_rx_header_t dstar_hdr;
+static dstar_rx_frame_t  dstar_last;
+static p25_rx_frame_t    p25_last;
+static bool              have_nxdn;
+static bool              have_ysf;
+static bool              have_dstar_hdr;
+static bool              have_dstar_frame;
+static bool              have_p25;
+static char              ysf_text[YSF_RX_TEXT_MAX + 1];
+static char              dstar_text[DSTAR_RX_TEXT_LEN + 1];
+
+// ---- speech -------------------------------------------------------------------------------------
+
+#define DIGI_SPURT_US  400000  // a pause this long starts a new talk spurt
+#define DIGI_PREFILL_MS 80     // lead with silence so the audio ring does not run dry
+
+static demod_mode_t digi_voice_mode = MODE_COUNT;
+static int64_t      digi_voice_last_us;
+
+static void digi_voice_reset(demod_mode_t mode) {
+    switch (mode) {
+        case MODE_NXDN:
+        case MODE_YSF:
+            ambe_vocoder_reset();
+            break;
+        case MODE_P25:
+            imbe_vocoder_reset();
+            break;
+        case MODE_DSTAR:
+            dstar_vocoder_reset();
+            break;
+        default:
+            break;
+    }
+}
+
+// Called once per received voice frame, before decoding it.
+static void digi_voice_begin(demod_mode_t mode) {
+    const int64_t now = esp_timer_get_time();
+    if (mode != digi_voice_mode || now - digi_voice_last_us > DIGI_SPURT_US) {
+        static const int16_t silence[480];
+        digi_voice_reset(mode);
+        dec_speech_reset();
+        for (int i = 0; i < DIGI_PREFILL_MS / 10; i++) audio_push(silence, 480);
+    }
+    digi_voice_mode    = mode;
+    digi_voice_last_us = now;
+}
+
+static void digi_voice_out(const int16_t* pcm, int n) {
+    digi_voice_last_us = esp_timer_get_time();
+    dec_speech_out(pcm, n);
+}
+
+static const char* nxdn_type_name(nxdn_frame_type_t t) {
+    switch (t) {
+        case NXDN_FRAME_VOICE:
+            return "voice";
+        case NXDN_FRAME_VOICE_FACCH:
+            return "voice+FACCH";
+        case NXDN_FRAME_IDLE:
+            return "idle";
+        case NXDN_FRAME_DATA:
+            return "data";
+        case NXDN_FRAME_CONTROL:
+            return "control";
+        default:
+            return "unknown";
+    }
+}
+
+static const char* nxdn_rfch_name(uint8_t v) {
+    switch (v) {
+        case NXDN_RX_RF_RCCH:
+            return "RCCH";
+        case NXDN_RX_RF_RTCH:
+            return "RTCH";
+        case NXDN_RX_RF_RDCH:
+            return "RDCH";
+        default:
+            return "RTCH-C";
+    }
+}
+
+static const char* ysf_fi_name(uint8_t v) {
+    switch (v) {
+        case YSF_FI_HEADER:
+            return "header";
+        case YSF_FI_COMMUNICATION:
+            return "communication";
+        case YSF_FI_TERMINATOR:
+            return "terminator";
+        default:
+            return "test";
+    }
+}
+
+static const char* ysf_cm_name(uint8_t v) {
+    switch (v) {
+        case YSF_CM_GROUP:
+            return "group";
+        case YSF_CM_RADIO_ID:
+            return "radio ID";
+        case YSF_CM_INDIVIDUAL:
+            return "individual";
+        default:
+            return "reserved";
+    }
+}
+
+static const char* ysf_dt_name(uint8_t v) {
+    switch (v) {
+        case YSF_DT_VD_MODE1:
+            return "V/D 1";
+        case YSF_DT_DATA_FR:
+            return "data";
+        case YSF_DT_VD_MODE2:
+            return "V/D 2";
+        default:
+            return "voice";
+    }
+}
+
+static const char* dstar_state_name(dstar_rx_state_t v) {
+    switch (v) {
+        case DSTAR_RX_STATE_SEARCH:
+            return "search";
+        case DSTAR_RX_STATE_HEADER:
+            return "header";
+        default:
+            return "data";
+    }
+}
+
+// ---- callbacks ---------------------------------------------------------------------------------
+
+static void on_nxdn(void* user, const nxdn_frame_t* f) {
+    (void)user;
+    memcpy(&nxdn_last, f, sizeof(nxdn_last));
+    have_nxdn = true;
+
+    if (f->ambe_count > 0) {
+        static int16_t pcm[AMBE_VOCODER_PCM_SAMPLES];
+        digi_voice_begin(MODE_NXDN);
+        for (unsigned i = 0; i < f->ambe_count && i < NXDN_RX_VCH_PER_FRAME; i++) {
+            if (ambe_vocoder_decode(f->ambe[i], pcm) == 0) {
+                digi_voice_out(pcm, AMBE_VOCODER_PCM_SAMPLES);
+            }
+        }
+    }
+}
+
+static void on_ysf(void* user, const ysf_frame_t* f) {
+    (void)user;
+    memcpy(&ysf_last, f, sizeof(ysf_last));
+    have_ysf = true;
+    if (f->text_changed && rx != NULL) {
+        uint8_t     complete = 0;
+        const char* text     = ysf_rx_text((const ysf_rx_t*)rx, &complete);
+        if (text != NULL) snprintf(ysf_text, sizeof(ysf_text), "%s", text);
+    }
+
+    if (f->voice_count > 0 && f->fich.dt != YSF_DT_VOICE_FR) {
+        static int16_t pcm[AMBE_VOCODER_PCM_SAMPLES];
+        digi_voice_begin(MODE_YSF);
+        for (unsigned i = 0; i < f->voice_count && i < YSF_RX_VOICE_SLOTS; i++) {
+            const ysf_voice_slot_t* slot = &f->voice[i];
+            int                     rc   = -1;
+            if (slot->nbits == 72) {
+                uint8_t frame[AMBE_VOCODER_FRAME_BYTES] = {0};
+                for (int b = 0; b < 72; b++) {
+                    frame[b >> 3] = (uint8_t)((frame[b >> 3] << 1) | (slot->bits[b] & 1u));
+                }
+                rc = ambe_vocoder_decode(frame, pcm);
+            } else if (slot->nbits == 49) {
+                rc = ambe_vocoder_decode_ambe(slot->bits, pcm);
+            }
+            if (rc == 0) digi_voice_out(pcm, AMBE_VOCODER_PCM_SAMPLES);
+        }
+    }
+}
+
+static void on_dstar_header(void* user, const dstar_rx_header_t* h) {
+    (void)user;
+    memcpy(&dstar_hdr, h, sizeof(dstar_hdr));
+    have_dstar_hdr = true;
+}
+
+static void on_dstar_frame(void* user, const dstar_rx_frame_t* f) {
+    (void)user;
+    memcpy(&dstar_last, f, sizeof(dstar_last));
+    have_dstar_frame = true;
+
+    if (have_dstar_hdr && (dstar_hdr.flags[0] & DSTAR_RX_FLAG_DATA)) return;
+    static int16_t pcm[DSTAR_VOCODER_PCM_SAMPLES];
+    digi_voice_begin(MODE_DSTAR);
+    if (dstar_vocoder_decode(f->voice, pcm) == 0) {
+        digi_voice_out(pcm, DSTAR_VOCODER_PCM_SAMPLES);
+    }
+}
+
+static void on_dstar_slow(void* user, const dstar_rx_slow_t* s) {
+    (void)user;
+    if (s->text != NULL) snprintf(dstar_text, sizeof(dstar_text), "%s", s->text);
+}
+
+static void on_p25(void* user, const p25_rx_frame_t* f) {
+    (void)user;
+    memcpy(&p25_last, f, sizeof(p25_last));
+    have_p25 = true;
+
+    if (f->voiceCount > 0) {
+        static int16_t pcm[IMBE_VOCODER_PCM_SAMPLES];
+        digi_voice_begin(MODE_P25);
+        for (unsigned i = 0; i < f->voiceCount && i < P25_RX_IMBE_PER_LDU; i++) {
+            if (!f->voiceValid[i]) continue;
+            if (imbe_vocoder_decode_errs(f->voice[i], 0, pcm) == 0) {
+                digi_voice_out(pcm, IMBE_VOCODER_PCM_SAMPLES);
+            }
+        }
+    }
+}
+
+// ---- allocation and receiver lifecycle ----------------------------------------------------------
+
+static void* psram_alloc(size_t n) {
+    void* p = heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (p == NULL) p = heap_caps_malloc(n, MALLOC_CAP_8BIT);
+    return p;
+}
+
+static void psram_free(void* p) {
+    heap_caps_free(p);
+}
+
+static void* dstar_alloc(size_t n, void* user) {
+    (void)user;
+    return psram_alloc(n);
+}
+
+static void dstar_free(void* p, void* user) {
+    (void)user;
+    psram_free(p);
+}
+
+static void destroy_current(void) {
+    switch (active) {
+        case MODE_NXDN:
+            nxdn_rx_destroy((nxdn_rx_t*)rx);
+            break;
+        case MODE_YSF:
+            ysf_rx_destroy((ysf_rx_t*)rx);
+            break;
+        case MODE_DSTAR:
+            dstar_rx_destroy((dstar_rx_t*)rx);
+            break;
+        case MODE_P25:
+            p25_rx_destroy((p25_rx_t*)rx);
+            break;
+        default:
+            break;
+    }
+    rx     = NULL;
+    active = MODE_COUNT;
+    memset(&snap, 0, sizeof(snap));
+}
+
+static void reset_current(void) {
+    switch (active) {
+        case MODE_NXDN:
+            nxdn_rx_reset((nxdn_rx_t*)rx);
+            break;
+        case MODE_YSF:
+            ysf_rx_reset((ysf_rx_t*)rx);
+            break;
+        case MODE_DSTAR:
+            dstar_rx_reset((dstar_rx_t*)rx);
+            break;
+        case MODE_P25:
+            p25_rx_reset((p25_rx_t*)rx);
+            break;
+        default:
+            break;
+    }
+    have_nxdn = have_ysf = have_dstar_hdr = have_dstar_frame = have_p25 = false;
+    ysf_text[0]   = 0;
+    dstar_text[0] = 0;
+}
+
+static void create_current(demod_mode_t mode) {
+    switch (mode) {
+        case MODE_NXDN: {
+            nxdn_rx_config_t cfg;
+            nxdn_rx_config_default(&cfg);
+            cfg.on_frame = on_nxdn;
+            cfg.polarity = NXDN_POLARITY_AUTO;
+            rx           = nxdn_rx_create(&cfg);
+            break;
+        }
+        case MODE_YSF: {
+            ysf_rx_config_t cfg = {0};
+            cfg.frame_cb        = on_ysf;
+            cfg.alloc           = psram_alloc;
+            cfg.free            = psram_free;
+            rx                  = ysf_rx_create(&cfg);
+            break;
+        }
+        case MODE_DSTAR: {
+            dstar_rx_config_t cfg = {0};
+            cfg.on_header         = on_dstar_header;
+            cfg.on_frame          = on_dstar_frame;
+            cfg.on_slow           = on_dstar_slow;
+            cfg.alloc             = dstar_alloc;
+            cfg.free              = dstar_free;
+            rx                    = dstar_rx_create(&cfg);
+            break;
+        }
+        case MODE_P25: {
+            p25_rx_config_t cfg = {0};
+            cfg.frame_cb        = on_p25;
+            cfg.alloc           = psram_alloc;
+            cfg.free            = psram_free;
+            rx                  = p25_rx_create(&cfg);
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+void digi_app_init(void) {
+    if (lock == NULL) lock = xSemaphoreCreateMutex();
+}
+
+void digi_app_select(demod_mode_t mode) {
+    digi_voice_mode    = MODE_COUNT;
+    digi_voice_last_us = 0;
+    if (!mode_is_digi_port(mode)) {
+        if (active != MODE_COUNT) destroy_current();
+        return;
+    }
+    if (mode == active) {
+        if (rx != NULL) reset_current();
+        return;
+    }
+    destroy_current();
+    active = mode;
+    create_current(mode);
+    if (rx == NULL) ESP_LOGE(TAG, "mode %s: out of memory", mode_names[mode]);
+}
+
+// ---- panel formatting --------------------------------------------------------------------------
+
+static void publish(const digi_snap_t* s) {
+    if (lock != NULL) {
+        xSemaphoreTake(lock, portMAX_DELAY);
+        snap = *s;
+        xSemaphoreGive(lock);
+    } else {
+        snap = *s;
+    }
+}
+
+static void format_nxdn(digi_snap_t* s) {
+    nxdn_rx_status_t st;
+    nxdn_rx_get_status((const nxdn_rx_t*)rx, &st);
+    s->available = true;
+    s->synced    = st.synced;
+    snprintf(s->line[0], MODE_PANEL_LEN, "NXDN48  2400 sym/s  %s  frames %lu",
+             st.synced ? "sync" : "searching", (unsigned long)st.frames);
+    if (!have_nxdn) {
+        snprintf(s->line[1], MODE_PANEL_LEN, "No frame yet");
+        snprintf(s->line[2], MODE_PANEL_LEN, "score %.2f  EVM %.1f%%  sync errors %d",
+                 (double)st.last_score, (double)(st.last_evm * 100.0f), (int)st.last_sync_errors);
+        snprintf(s->line[3], MODE_PANEL_LEN, "voice %lu  AMBE %lu  SACCH %lu  dropped %lu",
+                 (unsigned long)st.voice_frames, (unsigned long)st.ambe_frames,
+                 (unsigned long)st.sacch_ok, (unsigned long)st.dropped);
+        snprintf(s->line[4], MODE_PANEL_LEN, "AMBE+2 decoder: voice plays when frames arrive");
+        return;
+    }
+    snprintf(s->line[1], MODE_PANEL_LEN, "%s  LICH %02X  %s  parity %s  %s",
+             nxdn_type_name(nxdn_last.type), nxdn_last.lich, nxdn_rfch_name(nxdn_last.rfch),
+             nxdn_last.lich_parity_ok ? "ok" : "bad", nxdn_last.direction ? "out" : "in");
+    snprintf(s->line[2], MODE_PANEL_LEN, "SACCH %s  SR %02X  AMBE %u/4  steal %u",
+             nxdn_last.sacch_ok ? "ok" : "bad", nxdn_last.sacch_sr, nxdn_last.ambe_count,
+             nxdn_last.steal);
+    snprintf(s->line[3], MODE_PANEL_LEN, "score %.2f  EVM %.1f%%  sync errors %d",
+             (double)nxdn_last.score, (double)(nxdn_last.evm * 100.0f), (int)nxdn_last.sync_errors);
+    snprintf(s->line[4], MODE_PANEL_LEN, "voice %lu  AMBE %lu  SACCH %lu  dropped %lu",
+             (unsigned long)st.voice_frames, (unsigned long)st.ambe_frames,
+             (unsigned long)st.sacch_ok, (unsigned long)st.dropped);
+}
+
+static void format_ysf(digi_snap_t* s) {
+    ysf_rx_status_t st;
+    ysf_rx_get_status((const ysf_rx_t*)rx, &st);
+    s->available = true;
+    s->synced    = st.synced;
+    snprintf(s->line[0], MODE_PANEL_LEN, "YSF  C4FM 4800 sym/s  %s  frames %lu",
+             st.synced ? "sync" : "searching", (unsigned long)st.frames);
+    if (!have_ysf) {
+        snprintf(s->line[1], MODE_PANEL_LEN, "No frame yet  FICH ok %lu bad %lu",
+                 (unsigned long)st.fich_ok, (unsigned long)st.fich_bad);
+        snprintf(s->line[2], MODE_PANEL_LEN, "EVM %u%%  sync errors %u", st.evm, st.sync_errors);
+        snprintf(s->line[3], MODE_PANEL_LEN, "voice %lu  data %lu  text %lu",
+                 (unsigned long)st.voice_slots, (unsigned long)st.data_blocks,
+                 (unsigned long)st.text_messages);
+        snprintf(s->line[4], MODE_PANEL_LEN, "AMBE+2 decoder: voice plays when frames arrive");
+        return;
+    }
+    snprintf(s->line[1], MODE_PANEL_LEN, "FI %s  CM %s  DT %s  DGID %u",
+             ysf_fi_name(ysf_last.fich.fi), ysf_cm_name(ysf_last.fich.cm),
+             ysf_dt_name(ysf_last.fich.dt), ysf_last.fich.dgid);
+    snprintf(s->line[2], MODE_PANEL_LEN, "DEST \"%s\"  SRC \"%s\"", ysf_last.call.dest,
+             ysf_last.call.source);
+    snprintf(s->line[3], MODE_PANEL_LEN, "voice %u slots  FICH %s  EVM %u%%  sync err %u",
+             ysf_last.voice_count, ysf_last.fich.valid ? "ok" : "bad", ysf_last.evm,
+             ysf_last.sync_errors);
+    snprintf(s->line[4], MODE_PANEL_LEN, "text \"%s\"", ysf_text[0] ? ysf_text : "none");
+}
+
+static void format_dstar(digi_snap_t* s) {
+    dstar_rx_status_t st;
+    dstar_rx_get_status((const dstar_rx_t*)rx, &st);
+    s->available = true;
+    s->synced    = st.synced;
+    snprintf(s->line[0], MODE_PANEL_LEN, "D-STAR DV 4800 bps  %s  level %d",
+             dstar_state_name(st.state), (int)st.last_level);
+    if (!have_dstar_hdr) {
+        snprintf(s->line[1], MODE_PANEL_LEN, "No header yet  headers %lu  crc fail %lu",
+                 (unsigned long)st.headers, (unsigned long)st.header_crc_fail);
+        snprintf(s->line[2], MODE_PANEL_LEN, "frames %lu  resyncs %lu", (unsigned long)st.frames,
+                 (unsigned long)st.resyncs);
+        snprintf(s->line[3], MODE_PANEL_LEN, "voice 72 bits  slow 24 bits  text %lu",
+                 (unsigned long)st.texts);
+        snprintf(s->line[4], MODE_PANEL_LEN, "AMBE 3600x2400 decoder: voice plays with frames");
+        return;
+    }
+    snprintf(s->line[1], MODE_PANEL_LEN, "RPT2 %s  RPT1 %s  UR %s", dstar_hdr.rpt2, dstar_hdr.rpt1,
+             dstar_hdr.ur);
+    snprintf(s->line[2], MODE_PANEL_LEN, "MY %s %s  flags %s%s%s%s", dstar_hdr.my, dstar_hdr.sfx,
+             (dstar_hdr.flags[0] & DSTAR_RX_FLAG_DATA) ? "data " : "",
+             (dstar_hdr.flags[0] & DSTAR_RX_FLAG_REPEATER) ? "rpt " : "",
+             (dstar_hdr.flags[0] & DSTAR_RX_FLAG_EMERGENCY) ? "emerg " : "",
+             (dstar_hdr.flags[0] & DSTAR_RX_FLAG_CONTROL) ? "ctrl" : "");
+    snprintf(s->line[3], MODE_PANEL_LEN, "frame %lu  voice 72b  slow 24b  text \"%s\"",
+             have_dstar_frame ? (unsigned long)dstar_last.index : 0UL,
+             dstar_text[0] ? dstar_text : "none");
+    snprintf(s->line[4], MODE_PANEL_LEN, "headers %lu  resyncs %lu  eot %lu  slow blocks %lu",
+             (unsigned long)st.headers, (unsigned long)st.resyncs, (unsigned long)st.eot,
+             (unsigned long)st.slow_blocks);
+}
+
+static void format_p25(digi_snap_t* s) {
+    p25_rx_status_t st;
+    p25_rx_get_status((const p25_rx_t*)rx, &st);
+    s->available = true;
+    s->synced    = st.synced;
+    snprintf(s->line[0], MODE_PANEL_LEN, "P25 P1  C4FM 4800 sym/s  %s  NAC %03X",
+             st.synced ? "sync" : "searching", st.nac);
+    if (!have_p25) {
+        snprintf(s->line[1], MODE_PANEL_LEN, "No frame yet  frames %lu  rejects %lu",
+                 (unsigned long)st.frames, (unsigned long)st.nidRejects);
+        snprintf(s->line[2], MODE_PANEL_LEN, "LDU1 %lu  LDU2 %lu  TSBK %lu",
+                 (unsigned long)st.ldu1, (unsigned long)st.ldu2, (unsigned long)st.tsbk);
+        snprintf(s->line[3], MODE_PANEL_LEN, "IMBE %lu  bad %lu  bits corrected %lu",
+                 (unsigned long)st.imbeFrames, (unsigned long)st.imbeBad,
+                 (unsigned long)st.imbeBits);
+        snprintf(s->line[4], MODE_PANEL_LEN, "IMBE decoder: voice plays when frames arrive");
+        return;
+    }
+    snprintf(s->line[1], MODE_PANEL_LEN, "%s  BCH %d  %s", p25_duid_name(p25_last.duid),
+             p25_last.bchErrors, p25_last.inverted ? "inverted" : "normal");
+    snprintf(s->line[2], MODE_PANEL_LEN, "TG %u  SRC %lu  voice %u/9  IMBE err %d",
+             p25_last.talkgroup, (unsigned long)p25_last.source, p25_last.voiceCount,
+             p25_last.imbeErrors);
+    snprintf(s->line[3], MODE_PANEL_LEN, "TSBK %s  op %02X  frames %lu  LDU1 %lu",
+             p25_last.tsbkValid ? "ok" : "none", p25_last.tsbkOpcode, (unsigned long)st.frames,
+             (unsigned long)st.ldu1);
+    snprintf(s->line[4], MODE_PANEL_LEN, "IMBE decoder: voice plays when frames arrive");
+}
+
+static void refresh(demod_mode_t mode) {
+    digi_snap_t s;
+    memset(&s, 0, sizeof(s));
+    switch (mode) {
+        case MODE_NXDN:
+            format_nxdn(&s);
+            break;
+        case MODE_YSF:
+            format_ysf(&s);
+            break;
+        case MODE_DSTAR:
+            format_dstar(&s);
+            break;
+        case MODE_P25:
+            format_p25(&s);
+            break;
+        default:
+            s.available = false;
+            break;
+    }
+    publish(&s);
+}
+
+void digi_app_feed(demod_mode_t mode, const float* disc, int n) {
+    if (mode != active || rx == NULL || disc == NULL || n <= 0) return;
+    switch (mode) {
+        case MODE_NXDN:
+            nxdn_rx_process_f32((nxdn_rx_t*)rx, disc, (size_t)n);
+            break;
+        case MODE_YSF:
+            ysf_rx_process_f32((ysf_rx_t*)rx, disc, (size_t)n);
+            break;
+        case MODE_DSTAR:
+            dstar_rx_process_f32((dstar_rx_t*)rx, disc, (size_t)n);
+            break;
+        case MODE_P25:
+            p25_rx_process_f32((p25_rx_t*)rx, disc, (size_t)n);
+            break;
+        default:
+            return;
+    }
+    refresh(mode);
+}
+
+void digi_app_panel(demod_mode_t mode, char lines[MODE_PANEL_LINES][MODE_PANEL_LEN]) {
+    digi_snap_t s;
+    memset(&s, 0, sizeof(s));
+    if (lock != NULL) {
+        xSemaphoreTake(lock, portMAX_DELAY);
+        s = snap;
+        xSemaphoreGive(lock);
+    } else {
+        s = snap;
+    }
+    if (mode != active || !s.available) {
+        memset(lines, 0, MODE_PANEL_LINES * MODE_PANEL_LEN);
+        snprintf(lines[0], MODE_PANEL_LEN, "%s: receiver not started", mode_names[mode]);
+        snprintf(lines[1], MODE_PANEL_LEN, "Select the mode again to open the decoder.");
+        return;
+    }
+    memcpy(lines, s.line, sizeof(s.line));
+}

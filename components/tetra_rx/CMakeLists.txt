@@ -9,6 +9,7 @@ idf_component_register(
         "src/tetra_modem.c"
         "src/tetra_lmac.c"
         "src/tetra_umac.c"
+        "src/tetra_nwrk.c"
         "src/tetra_cmce.c"
         "src/tetra_tch.c"
         "src/tetra_viterbi.c"

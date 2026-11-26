@@ -9,8 +9,11 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include "dmr_rx.h"
 #include "dsp.h"
+#include "digi_app.h"
+#include "mode_ext.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -18,8 +21,14 @@
 #include "freertos/semphr.h"
 #include "tetra_codec.h"
 #include "tetra_rx.h"
+#include "tetra_ul.h"
 
 static const char TAG[] = "decoder";
+
+// Call history timestamps are wall clock, seconds resolution is enough for a log line.
+static int64_t wall_us(void) {
+    return (int64_t)time(NULL) * 1000000LL;
+}
 
 // ---- Event log -----------------------------------------------------------------------------------
 
@@ -97,6 +106,14 @@ static void speech_out(const int16_t* pcm, int n) {
     audio_push(out, n * UP_FACTOR);
 }
 
+void dec_speech_out(const int16_t* pcm, int n) {
+    speech_out(pcm, n);
+}
+
+void dec_speech_reset(void) {
+    memset(up_x, 0, sizeof(up_x));
+}
+
 // ---- DMR -----------------------------------------------------------------------------------------
 
 static dmr_rx_t* dmr;
@@ -130,9 +147,11 @@ int dec_speaker_slot(void) {
 #define JITTER_MS 80
 
 static void* dec_alloc(size_t size) {
-    // Decoder state is touched for every sample: internal RAM if there is room, PSRAM otherwise.
-    void* p = heap_caps_malloc(size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    if (p == NULL) p = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    // Decoder state is large and only touched by the CPU: keep it in PSRAM so the internal DMA
+    // pool stays free for the USB host, which needs a pipe before it can even enumerate the
+    // dongle. Internal RAM is only the fallback when PSRAM is unavailable.
+    void* p = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (p == NULL) p = heap_caps_malloc(size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     return p;
 }
 
@@ -208,18 +227,37 @@ static void on_dmr_event(void* user, const dmr_event_t* e) {
             // Without the link control (late entry) there is nothing to log yet; the timeslot line
             // already shows the call.
             if (!e->u.call.ids_valid) break;
+            {
+                calllog_entry_t c = {0};
+                c.sys             = CALLLOG_DMR;
+                c.slot            = e->slot;
+                c.call_id         = e->slot;  // one call per timeslot: the slot is the key
+                c.src             = e->u.call.src_id;
+                c.dst             = e->u.call.dst_id;
+                c.freq_hz         = g_set.freq_hz;
+                c.start_us        = wall_us();
+                c.group           = e->u.call.group;
+                c.encrypted       = e->u.call.encrypted;
+                c.emergency       = e->u.call.emergency;
+                snprintf(c.kind, sizeof(c.kind), "voice");
+                calllog_open(&c);
+            }
             fmt_call(call, sizeof(call), &e->u.call);
             log_event("TS%u voice: %s%s%s%s", e->slot, call, e->u.call.encrypted ? "  ENCRYPTED" : "",
                       e->u.call.emergency ? "  EMERGENCY" : "", e->u.call.late_entry ? "  (late entry)" : "");
             break;
         case DMR_EVT_CALL_END:
+            calllog_close(e->slot, wall_us());
             if (!e->u.call.ids_valid && e->u.call.voice_bursts < 6) break;
             fmt_call(call, sizeof(call), &e->u.call);
             log_event("TS%u call end: %s, %u.%u s", e->slot, call, (unsigned)(e->u.call.voice_bursts * 6 / 100),
                       (unsigned)(e->u.call.voice_bursts * 6 / 10 % 10));
             break;
         case DMR_EVT_TALKER_ALIAS:
-            if (e->u.talker_alias.complete) log_event("TS%u talker alias: %.48s", e->slot, e->u.talker_alias.text);
+            if (e->u.talker_alias.complete) {
+                calllog_update_name(e->slot, e->u.talker_alias.text);
+                log_event("TS%u talker alias: %.48s", e->slot, e->u.talker_alias.text);
+            }
             break;
         case DMR_EVT_CSBK:
             if (e->u.csbk.has_ids) {
@@ -331,19 +369,122 @@ static void dmr_lines(char lines[DEC_LINES][DEC_LINE_LEN]) {
 
 static tetra_rx_t*       tetra;
 static tetra_rx_status_t tetra_st;  // snapshot taken in the DSP task (the library does no locking)
-static uint32_t          tetra_sig_clear, tetra_sig_enc;  // signalling PDUs since the last reset
+static tetra_ul_t*       tetra_ul_rx;
+static tetra_ul_status_t tetra_ul_st;  // snapshot taken in the DSP task
+
+typedef struct {
+    uint8_t  type, train, n_blocks, crc_ok, slot, subslot;
+    uint8_t  chan[2];
+    uint16_t nbits[2];
+    uint8_t  blk_crc_ok[2];
+    uint8_t  blk_decoded[2];
+    float    score, freq_offset_hz, snr_db;
+} tetra_ul_snap_t;
+
+static tetra_ul_snap_t tetra_ul_snap;  // last burst, valid while tetra_ul_have
+static bool            tetra_ul_have;
+static int64_t         tetra_ul_log_us;  // when the last uplink burst went to the log
+static uint32_t tetra_sig_clear, tetra_sig_enc;  // signalling PDUs since the last reset
+static uint8_t  tetra_nbr_count;                 // cells in the last D-NWRK-BROADCAST
+static int64_t  tetra_nbr_log_us;                // when the neighbour list last went to the log
 static uint32_t          tetra_main_hz;                   // last broadcast info that went to the log
 static int               tetra_la = -1;
 static int64_t           tetra_tch_us[4] = {-10000000, -10000000, -10000000, -10000000};  // last speech frame per timeslot
 static volatile bool     tetra_cell;  // a cell broadcast was decoded since the last burst sync
 static volatile uint16_t tetra_mcc, tetra_mnc;  // ... and the network it named
+static volatile uint8_t  tetra_cc;              // ... and its colour code
 static int               tetra_air_enc = -1;  // what the cell broadcasts: -1 not seen yet, 0 off, 1 on
+
+tetra_dl_t g_tetra_dl;  // traffic carrier announcements, for the follow in the UI task
 
 // Speech of one timeslot comes as 60 ms (two frames) per TDMA frame of 56.67 ms, with nothing in
 // frame 18: over a multiframe the output buffer gains 57 ms and then loses it in one go. A talk
 // spurt therefore starts with this much silence, so the buffer survives a start right before the gap.
 #define TETRA_PREFILL_MS 90
 #define TETRA_SPURT_US   400000  // a pause this long ends a talk spurt (the frame 18 gap is 113 ms)
+
+static const char* tetra_ul_type_name(uint8_t type) {
+    switch (type) {
+        case TETRA_UL_BURST_NUB_N: return "NUB n";
+        case TETRA_UL_BURST_NUB_P: return "NUB p";
+        case TETRA_UL_BURST_CB: return "CB";
+        default: return "none";
+    }
+}
+
+static const char* tetra_ul_chan_name(uint8_t chan) {
+    switch (chan) {
+        case TETRA_UL_CH_SCH_HU: return "SCH/HU";
+        case TETRA_UL_CH_SCH_F: return "SCH/F";
+        case TETRA_UL_CH_SCH_HD: return "SCH/HD";
+        case TETRA_UL_CH_TCH_S: return "TCH/S";
+        case TETRA_UL_CH_TCH_S_HALF: return "TCH/S half";
+        default: return "?";
+    }
+}
+
+// Called from tetra_ul_process_cf32(), in the DSP task. The panel only needs the last burst and
+// the counters, so keep a copy of the fields and let the library's pointers go.
+static void on_tetra_ul_burst(void* user, const tetra_ul_burst_t* b) {
+    (void)user;
+    if (tetra_ul_rx == NULL) return;
+    tetra_ul_status_t st;
+    tetra_ul_get_status(tetra_ul_rx, &st);
+    if (lock) xSemaphoreTake(lock, portMAX_DELAY);
+    tetra_ul_st   = st;
+    tetra_ul_snap = (tetra_ul_snap_t){
+        .type           = b->type,
+        .train          = b->train,
+        .n_blocks       = b->n_blocks,
+        .crc_ok         = b->crc_ok,
+        .slot           = b->slot,
+        .subslot        = b->subslot,
+        .score          = b->sync_score,
+        .freq_offset_hz = b->freq_offset_hz,
+        .snr_db         = b->snr_db,
+    };
+    for (int i = 0; i < 2 && i < b->n_blocks; i++) {
+        tetra_ul_snap.chan[i]        = b->blk[i].chan;
+        tetra_ul_snap.nbits[i]       = b->blk[i].nbits;
+        tetra_ul_snap.blk_crc_ok[i]  = b->blk[i].crc_ok;
+        tetra_ul_snap.blk_decoded[i] = b->blk[i].decoded;
+    }
+    tetra_ul_have = true;
+    xSemaphoreGive(lock);
+
+    // Full-slot TCH/S carries two 137-bit ACELP frames. The codec is the same opt-in ETSI decoder
+    // the downlink uses; only play blocks whose parity check passed.
+    if (b->n_blocks > 0 && b->blk[0].chan == TETRA_UL_CH_TCH_S && b->blk[0].crc_ok &&
+        tetra_codec_available()) {
+        const int64_t now = esp_timer_get_time();
+        bool          start;
+        if (voice_gate(b->slot + 1, 0, now, TETRA_SPURT_US, TETRA_SPURT_US, &start)) {
+            if (start) {
+                static const int16_t silence[480];
+                for (int i = 0; i < TETRA_PREFILL_MS / 10; i++) audio_push(silence, 480);
+                tetra_codec_reset();
+            }
+            if (tetra_cell) rec_note_plmn(tetra_mcc, tetra_mnc);
+            uint8_t frames[2][TETRA_CODEC_FRAME_BITS];
+            tetra_acelp_type2_to_codec(b->blk[0].bits, &frames[0][0]);
+            static int16_t pcm[TETRA_CODEC_FRAME_SAMPLES];
+            for (int f = 0; f < 2; f++) {
+                tetra_codec_decode(frames[f], false, pcm);
+                speech_out(pcm, TETRA_CODEC_FRAME_SAMPLES);
+            }
+        }
+    }
+
+    // One line every couple of seconds; a burst arrives every 56.67 ms and would drown the log.
+    int64_t now = esp_timer_get_time();
+    if (now - tetra_ul_log_us >= 2000000) {
+        tetra_ul_log_us = now;
+        const char* chan = b->n_blocks ? tetra_ul_chan_name(b->blk[0].chan) : "-";
+        log_event("UL %s  %s  %u bits  CRC %s  score %.2f  SNR %.0f dB", tetra_ul_type_name(b->type), chan,
+                  b->n_blocks ? (unsigned)b->blk[0].nbits : 0u, b->crc_ok ? "ok" : "fail",
+                  (double)b->sync_score, (double)b->snr_db);
+    }
+}
 
 static void fmt_mhz(char* out, size_t len, uint32_t hz) {
     snprintf(out, len, "%u.%04u", (unsigned)(hz / 1000000u), (unsigned)(hz % 1000000u / 100u));
@@ -431,6 +572,15 @@ static void tetra_signal(const tetra_rx_ev_signal_t* s) {
     const tetra_rx_cmce_t* c        = &s->cmce;
     char                   call[16] = "";
     char                   from[24] = "";
+    // A clear speech call set-up on another carrier: the follow in the UI task may move there.
+    // The call has to be announced twice before it does (see follow.c); this only publishes it.
+    if (s->pdu_type == TETRA_RX_CMCE_D_SETUP && s->chan_alloc.present && s->chan_alloc.dl_freq_hz != 0 &&
+        (c->fields & TETRA_RX_CMCE_F_BASIC_SERVICE) && c->circuit_mode == 0 && !c->e2e_encryption) {
+        g_tetra_dl.target_hz = s->chan_alloc.dl_freq_hz;
+        g_tetra_dl.call_id   = (c->fields & TETRA_RX_CMCE_F_CALL_ID) ? c->call_id : 0;
+        g_tetra_dl.speech    = true;
+        g_tetra_dl.ann_seq++;
+    }
     if (c->fields & TETRA_RX_CMCE_F_CALL_ID) snprintf(call, sizeof(call), " call %u", c->call_id);
     if ((c->fields & TETRA_RX_CMCE_F_PARTY) && c->party.present) {
         snprintf(from, sizeof(from), " from %u", (unsigned)c->party.ssi);
@@ -438,6 +588,19 @@ static void tetra_signal(const tetra_rx_ev_signal_t* s) {
     const char* e2e = ((c->fields & TETRA_RX_CMCE_F_BASIC_SERVICE) && c->e2e_encryption) ? "  E2EE" : "";
     switch (s->pdu_type) {
         case TETRA_RX_CMCE_D_SETUP: {
+            if (c->fields & TETRA_RX_CMCE_F_CALL_ID) {
+                calllog_entry_t cl = {0};
+                cl.sys             = CALLLOG_TETRA;
+                cl.call_id         = c->call_id;
+                cl.src             = (c->fields & TETRA_RX_CMCE_F_PARTY) && c->party.present ? c->party.ssi : 0;
+                cl.dst             = (s->addr.type != TETRA_RX_ADDR_NULL && s->addr.ssi != 0xFFFFFF) ? s->addr.ssi : 0;
+                cl.freq_hz         = s->chan_alloc.dl_freq_hz ? s->chan_alloc.dl_freq_hz : g_set.freq_hz;
+                cl.start_us        = wall_us();
+                cl.group           = (c->comm_type & 3) == 1 || (c->comm_type & 3) == 2;
+                cl.encrypted       = (c->fields & TETRA_RX_CMCE_F_BASIC_SERVICE) && c->e2e_encryption;
+                snprintf(cl.kind, sizeof(cl.kind), "voice");
+                calllog_open(&cl);
+            }
             static const char* const kind[4] = {"individual", "group", "group (ack)", "broadcast"};
             const char*              what    = (c->fields & TETRA_RX_CMCE_F_BASIC_SERVICE) ? kind[c->comm_type & 3] : "";
             log_event("D-SETUP%s %s%s to %s%s%s", call, what, from, dst, e2e, alloc);
@@ -457,6 +620,7 @@ static void tetra_signal(const tetra_rx_ev_signal_t* s) {
             break;
         case TETRA_RX_CMCE_D_RELEASE:
         case TETRA_RX_CMCE_D_DISCONNECT:
+            if (c->fields & TETRA_RX_CMCE_F_CALL_ID) calllog_close(c->call_id, wall_us());
             if (c->fields & TETRA_RX_CMCE_F_DISC_CAUSE) {
                 log_event("%.20s%s to %s  cause %u", s->pdu_name, call, dst, c->disconnect_cause);
                 break;
@@ -483,11 +647,15 @@ static void on_tetra_event(void* user, const tetra_rx_event_t* e) {
             }
             tetra_mcc  = e->u.bsch.mcc;
             tetra_mnc  = e->u.bsch.mnc;
+            tetra_cc   = e->u.bsch.colour_code;
+            if (tetra_ul_rx) tetra_ul_set_cell(tetra_ul_rx, tetra_mcc, tetra_mnc, tetra_cc);
             tetra_cell = true;
             break;
         case TETRA_RX_EV_SYSINFO: {
             const tetra_rx_ev_sysinfo_t* si = &e->u.sysinfo;
             tetra_air_enc                   = (si->bs_service_details & TETRA_RX_BSD_AIR_ENCRYPTION) ? 1 : 0;
+            g_tetra_dl.main_hz              = si->dl_freq_hz;
+            g_tetra_dl.ul_freq_hz           = si->ul_freq_hz;
             if (si->dl_freq_hz != tetra_main_hz || (int)si->location_area != tetra_la) {
                 tetra_main_hz = si->dl_freq_hz;
                 tetra_la      = si->location_area;
@@ -501,6 +669,22 @@ static void on_tetra_event(void* user, const tetra_rx_event_t* e) {
         case TETRA_RX_EV_SIGNAL:
             tetra_signal(&e->u.signal);
             break;
+        case TETRA_RX_EV_NEIGHBOURS: {
+            const tetra_rx_ev_nwrk_t* n = &e->u.nwrk;
+            tetra_nbr_count             = n->num_cells;
+            int64_t now                 = esp_timer_get_time();
+            if (now - tetra_nbr_log_us > 5000000) {
+                tetra_nbr_log_us = now;
+                if (n->num_cells > 0) {
+                    char f[16];
+                    fmt_mhz(f, sizeof(f), n->cell[0].dl_freq_hz);
+                    log_event("neighbours %u, first %s MHz LA %u", n->num_cells, f, n->cell[0].location_area);
+                } else {
+                    log_event("no neighbour cells advertised");
+                }
+            }
+            break;
+        }
         case TETRA_RX_EV_TRAFFIC: {
             // One event per traffic slot: two channel-decoded speech frames (or fewer, when half
             // slots were stolen for signalling).
@@ -517,6 +701,7 @@ static void on_tetra_event(void* user, const tetra_rx_event_t* e) {
                           (clear && !tetra_codec_available()) ? " (no speech codec in this build)" : "");
             }
             if (t->n_frames) tetra_tch_us[tn] = now;
+            if (t->n_frames) g_tetra_dl.activity_ms = (uint32_t)(now / 1000);
             if (!clear || !tetra_codec_available()) break;
 
             // Only one timeslot goes to the speaker: the selected one, or the one that started first.
@@ -565,7 +750,64 @@ static unsigned pct(uint32_t ok, uint32_t fail) {
     return ok + fail ? (unsigned)((uint64_t)ok * 100u / (ok + fail)) : 0;
 }
 
+// Fn+U tunes the receiver to the uplink of the cell. Near enough is exact enough: the UI sets the
+// frequency the decoder reported, and a manual step of 1 kHz or more is a different channel.
+static bool tetra_ul_tuned(void) {
+    uint32_t f  = g_set.freq_hz;
+    uint32_t ul = g_tetra_dl.ul_freq_hz;
+    return ul != 0 && (f == ul || (f > ul ? f - ul : ul - f) < 1000);
+}
+
+static void tetra_ul_lines(char lines[DEC_LINES][DEC_LINE_LEN]) {
+    if (tetra_ul_rx == NULL) {
+        snprintf(lines[0], DEC_LINE_LEN, "TETRA UL: receiver could not be started (out of memory)");
+        return;
+    }
+    tetra_ul_status_t st;
+    tetra_ul_snap_t   s;
+    bool              have;
+    xSemaphoreTake(lock, portMAX_DELAY);
+    st   = tetra_ul_st;
+    s    = tetra_ul_snap;
+    have = tetra_ul_have;
+    xSemaphoreGive(lock);
+
+    snprintf(lines[0], DEC_LINE_LEN, "TETRA UL  %s  bursts %u  blocks CRC %u%%  slot mask 0x%X",
+             st.locked ? "locked" : "searching", (unsigned)st.bursts, pct(st.crc_ok, st.crc_fail),
+             (unsigned)st.slot_mask);
+    if (have) {
+        const char* chan = s.n_blocks ? tetra_ul_chan_name(s.chan[0]) : "-";
+        snprintf(lines[1], DEC_LINE_LEN, "last %s  %s  %u bits  CRC %s  score %.2f", tetra_ul_type_name(s.type),
+                 chan, s.n_blocks ? (unsigned)s.nbits[0] : 0u, s.blk_crc_ok[0] ? "ok" : "fail",
+                 (double)s.score);
+        snprintf(lines[2], DEC_LINE_LEN, "offset %+.0f Hz  SNR %.0f dB  slot %u  %s", (double)s.freq_offset_hz,
+                 (double)s.snr_db, s.slot, s.blk_decoded[0] ? "decoded" : "raw");
+    } else {
+        snprintf(lines[1], DEC_LINE_LEN, "waiting for an uplink burst (mobile station transmissions)");
+        snprintf(lines[2], DEC_LINE_LEN, "no burst yet; Fn+U goes back to the downlink");
+    }
+    if (tetra_cell) {
+        snprintf(lines[3], DEC_LINE_LEN, "cell MCC %u MNC %u CC %u; scrambling code from the downlink",
+                 tetra_mcc, tetra_mnc, tetra_cc);
+    } else {
+        snprintf(lines[3], DEC_LINE_LEN, "no cell info: blocks decode unscrambled until a downlink cell is seen");
+    }
+    char recent[2][DEC_LINE_LEN];
+    int  n = dec_get_log(recent, 2);
+    if (n > 0) {
+        memcpy(lines[4], recent[0], DEC_LINE_LEN);
+    } else {
+        snprintf(lines[4], DEC_LINE_LEN,
+                 tetra_codec_available() ? "full-slot TCH/S plays through the ETSI codec"
+                                         : "no speech codec in this build");
+    }
+}
+
 static void tetra_lines(char lines[DEC_LINES][DEC_LINE_LEN]) {
+    if (tetra_ul_tuned()) {
+        tetra_ul_lines(lines);
+        return;
+    }
     if (tetra == NULL) {
         snprintf(lines[0], DEC_LINE_LEN, "TETRA: decoder could not be started (out of memory)");
         return;
@@ -602,11 +844,12 @@ static void tetra_lines(char lines[DEC_LINES][DEC_LINE_LEN]) {
                  "SNR %.0f dB  offset %+.0f Hz  clock %+.0f ppm  CRC %u%%  AACH %u%%  PDUs %u clear, %u enc",
                  (double)st.evm_snr_db, (double)st.freq_offset_hz, (double)st.timing_ppm, pct(ok, fail),
                  pct(st.chan[TETRA_RX_CH_AACH].ok, st.chan[TETRA_RX_CH_AACH].fail), (unsigned)clear, (unsigned)enc);
-        snprintf(lines[2], DEC_LINE_LEN, "TN1 %s  TN2 %s  TN3 %s  TN4 %s   audio: %s",
+        snprintf(lines[2], DEC_LINE_LEN, "TN1 %s  TN2 %s  TN3 %s  TN4 %s   audio: %s  nbr %u",
                  tetra_usage(1, st.slot[0].valid, st.slot[0].dl_usage, st.slot[0].enc_state),
                  tetra_usage(2, st.slot[1].valid, st.slot[1].dl_usage, st.slot[1].enc_state),
                  tetra_usage(3, st.slot[2].valid, st.slot[2].dl_usage, st.slot[2].enc_state),
-                 tetra_usage(4, st.slot[3].valid, st.slot[3].dl_usage, st.slot[3].enc_state), sel);
+                 tetra_usage(4, st.slot[3].valid, st.slot[3].dl_usage, st.slot[3].enc_state), sel,
+                 tetra_nbr_count);
     } else {
         snprintf(lines[1], DEC_LINE_LEN, "channel level %.0f dBFS", (double)st.level_dbfs);
         snprintf(lines[2], DEC_LINE_LEN, "audio: %s", sel);
@@ -622,6 +865,9 @@ void dec_init(void) {
     lock = xSemaphoreCreateMutex();
     // 3.9 kHz cutoff at 48 kHz: passes speech, removes the images of the 8 kHz stream above 4.6 kHz.
     dsp_design_lowpass(up_h, UP_TAPS, 3900.0f / (float)AUDIO_RATE, 50.0f);
+    aprs_app_init();
+    digi_app_init();
+    calllog_init();
 
     dmr_rx_config_t cfg;
     dmr_rx_config_default(&cfg);
@@ -638,19 +884,40 @@ void dec_init(void) {
     tcfg.free              = dec_free;
     tetra                  = tetra_rx_create(&tcfg);
     if (tetra == NULL) ESP_LOGE(TAG, "TETRA decoder: out of memory");
+
+    // The uplink receiver is only needed after Fn+U selects the cell uplink. Creating it here
+    // would take about 22 kB of internal RAM away from the USB host before the RTL-SDR has even
+    // enumerated; create it on the first uplink sample instead.
+}
+
+static void ensure_tetra_ul(void) {
+    if (tetra_ul_rx != NULL) return;
+    tetra_ul_cfg_t ucfg = {0};
+    ucfg.on_burst       = on_tetra_ul_burst;
+    tetra_ul_rx         = tetra_ul_create(&ucfg);
+    if (tetra_ul_rx == NULL) ESP_LOGE(TAG, "TETRA uplink decoder: out of memory");
 }
 
 void dec_reset(demod_mode_t mode) {
-    (void)mode;
     if (dmr) dmr_rx_reset(dmr);
     if (tetra) tetra_rx_reset(tetra);
+    if (tetra_ul_rx) tetra_ul_reset(tetra_ul_rx);
+    if (mode == MODE_APRS) aprs_app_reset();
+    digi_app_select(mode);
     xSemaphoreTake(lock, portMAX_DELAY);
     memset(&tetra_st, 0, sizeof(tetra_st));
+    memset(&tetra_ul_st, 0, sizeof(tetra_ul_st));
+    memset(&tetra_ul_snap, 0, sizeof(tetra_ul_snap));
+    tetra_ul_have   = false;
+    tetra_ul_log_us = 0;
     tetra_sig_clear = tetra_sig_enc = 0;
     xSemaphoreGive(lock);
     tetra_main_hz = 0;
     tetra_cell    = false;
+    tetra_cc      = 0;
     tetra_air_enc = -1;
+    tetra_nbr_count = 0;
+    tetra_nbr_log_us = 0;
     for (int i = 0; i < 4; i++) tetra_tch_us[i] = -10000000;
     tetra_la      = -1;
     voice_slot    = 0;
@@ -672,8 +939,22 @@ void dec_dmr_feed(const float* fm, int n) {
 }
 
 void dec_tetra_feed(const cf32_t* iq, int n) {
-    if (tetra == NULL || n <= 0) return;
+    if (n <= 0) return;
     _Static_assert(sizeof(cf32_t) == 2 * sizeof(float), "cf32_t must be an interleaved I/Q pair");
+    // Fn+U tunes the receiver to the cell uplink. The uplink bursts have their own training
+    // sequences and block layout, so they go to the uplink receiver, not to the downlink one.
+    if (tetra_ul_tuned()) {
+        ensure_tetra_ul();
+        if (tetra_ul_rx == NULL) return;
+        tetra_ul_process_cf32(tetra_ul_rx, (const float*)iq, (size_t)n);
+        tetra_ul_status_t st;
+        tetra_ul_get_status(tetra_ul_rx, &st);
+        xSemaphoreTake(lock, portMAX_DELAY);
+        tetra_ul_st = st;
+        xSemaphoreGive(lock);
+        return;
+    }
+    if (tetra == NULL) return;
     tetra_rx_process_cf32(tetra, (const float*)iq, (size_t)n);
     static tetra_rx_status_t st;
     tetra_rx_get_status(tetra, &st);
@@ -684,6 +965,7 @@ void dec_tetra_feed(const cf32_t* iq, int n) {
 
 int dec_tetra_constellation(cf32_t* iq, int max_symbols) {
     if (tetra == NULL || max_symbols <= 0) return 0;
+    if (tetra_ul_tuned()) return 0;
     return (int)tetra_rx_get_constellation(tetra, (float*)iq, (size_t)max_symbols);
 }
 
@@ -702,13 +984,24 @@ void dec_get_lines(demod_mode_t mode, char lines[DEC_LINES][DEC_LINE_LEN]) {
             snprintf(lines[1], DEC_LINE_LEN, "The frequency shown is the suppressed carrier; UP / DOWN change the step.");
             break;
         case MODE_WFM:
-            snprintf(lines[0], DEC_LINE_LEN, "Broadcast FM (mono)");
+            wfm_app_panel(lines);
+            if (lines[0][0] == 0) snprintf(lines[0], DEC_LINE_LEN, "Broadcast FM (mono)");
             break;
         case MODE_DMR:
             dmr_lines(lines);
             break;
         case MODE_TETRA:
             tetra_lines(lines);
+            break;
+        case MODE_APRS:
+            aprs_app_panel(lines);
+            if (lines[0][0] == 0) snprintf(lines[0], DEC_LINE_LEN, "APRS 1200 Bd AFSK (Bell 202)");
+            break;
+        case MODE_NXDN:
+        case MODE_P25:
+        case MODE_DSTAR:
+        case MODE_YSF:
+            digi_app_panel(mode, lines);
             break;
         default:
             break;

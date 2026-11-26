@@ -22,6 +22,10 @@ void dec_tetra_feed(const cf32_t* iq, int n);
 void dec_get_lines(demod_mode_t mode, char lines[DEC_LINES][DEC_LINE_LEN]);
 // Any task: the timeslot whose speech is going to the speaker right now, 0 if none.
 int dec_speaker_slot(void);
+// DSP task: interpolate one 8 kHz speech frame to the 48 kHz audio path and the recorder.
+void dec_speech_out(const int16_t* pcm, int n);
+// DSP task: drop the interpolator history (start of a new transmission).
+void dec_speech_reset(void);
 // Any task: the network (PLMN) of the TETRA cell the receiver is locked to. False if there is none.
 bool dec_tetra_plmn(unsigned* mcc, unsigned* mnc);
 // Any task: the most recent decoder events, newest first. Returns the number of lines copied.

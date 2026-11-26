@@ -12,6 +12,8 @@ void ui_frame(void);
 
 // The text of the bottom line, and whether it is a prompt or notice rather than the key help.
 void ui_help_text(char* text, size_t len, bool* highlight);
+// Largest useful scroll offset for the key list (F4), in rows.
+int ui_help_max_scroll(void);
 // Power in the demodulated band over the noise floor beside it, dB, from the spectrum on screen.
 // False until there is a spectrum.
 bool ui_snr_db(float* snr);

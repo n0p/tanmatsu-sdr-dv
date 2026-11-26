@@ -115,6 +115,11 @@ static void cmd_stat(void) {
                (unsigned)step_table[g_step_idx], (int)g_stat.direct, (int)g_stat.rtl_agc, (int)g_stat.soft_off_hz,
                g_mem_bank, (int)g_mem_ui, g_set.dmr_slot, g_set.tetra_slot, dec_speaker_slot(),
                esp_timer_get_time() < g_notice_until ? g_notice : "");
+    con_printf("#FOLLOW enabled=%d active=%d home=%u target=%u call=%u ann_seq=%u tdl_target=%u tdl_main=%u tdl_ul=%u "
+               "activity_ms=%u\n",
+               (int)g_set.tetra_follow, (int)g_follow.active, (unsigned)g_follow.home_hz, (unsigned)g_follow.target_hz,
+               (unsigned)g_follow.call_id, (unsigned)g_tetra_dl.ann_seq, (unsigned)g_tetra_dl.target_hz,
+               (unsigned)g_tetra_dl.main_hz, (unsigned)g_tetra_dl.ul_freq_hz, (unsigned)g_tetra_dl.activity_ms);
     con_printf("#LED a=%06x b=%06x snr=%.1f setting=%d full=%d sends=%u err=%d\n", (unsigned)g_led.a, (unsigned)g_led.b,
                (double)g_led.snr_db, g_led.setting, g_led.full, (unsigned)g_led.sends, g_led.err);
     con_printf("#BAT pct=%d mv=%u present=%d charging=%d usb=%d err=%d\n", g_bat.pct, (unsigned)g_bat.mv,
@@ -122,8 +127,9 @@ static void cmd_stat(void) {
     char help[160];
     bool prompt;
     ui_help_text(help, sizeof(help), &prompt);
-    con_printf("#UI menu=%d sel=%d sq_adjust=%d help=%d msgs=%d scroll=%d prompt=%d line=%s\n", (int)g_menu_open,
-               g_menu_sel, (int)g_sq_adjust, (int)g_help_open, (int)g_msgs_open, g_msgs_scroll, (int)prompt, help);
+    con_printf("#UI menu=%d sel=%d mode_menu=%d mode_sel=%d sq_adjust=%d help=%d msgs=%d scroll=%d prompt=%d line=%s\n",
+               (int)g_menu_open, g_menu_sel, (int)g_mode_open, g_mode_sel, (int)g_sq_adjust, (int)g_help_open,
+               (int)g_msgs_open, g_msgs_scroll, (int)prompt, help);
     con_printf("#MSG log=%d seen=%u kept=%d dup=%u written=%u errors=%u card=%d file=%s\n", (int)g_set.sds_log,
                (unsigned)g_msglog.seen, msglog_count(), (unsigned)g_msglog.dup, (unsigned)g_msglog.written,
                (unsigned)g_msglog.errors, (int)g_msglog.card, g_msglog.file);
@@ -530,6 +536,26 @@ static void handle_line(char* line) {
         con_printf("#OK sdslog=%d\n", (int)g_set.sds_log);
     } else if (strcmp(line, "sdstest") == 0) {
         cmd_sdstest(args);
+    } else if (strcmp(line, "follow") == 0 && *args) {
+        g_set.tetra_follow = atoi(args) != 0;
+        settings_mark_dirty();
+        con_printf("#OK tfollow=%d\n", (int)g_set.tetra_follow);
+    } else if (strcmp(line, "ul") == 0) {
+        app_tetra_ul_toggle();
+        con_printf("#OK freq=%u\n", (unsigned)g_set.freq_hz);
+    } else if (strcmp(line, "followtest") == 0 && *args) {
+        // Put a made-up D-SETUP announcement in the decoder's slot, to exercise the follow
+        // without a dongle: call it twice with the same frequency.
+        char*         end  = NULL;
+        unsigned long hz   = strtoul(args, &end, 10);
+        unsigned long call = (end && *end) ? strtoul(end, NULL, 10) : 0;
+        if (g_tetra_dl.main_hz == 0) g_tetra_dl.main_hz = g_set.freq_hz;
+        g_tetra_dl.target_hz = (uint32_t)hz;
+        g_tetra_dl.call_id   = (uint16_t)call;
+        g_tetra_dl.speech    = true;
+        g_tetra_dl.ann_seq++;
+        con_printf("#OK followtest seq=%u target=%u call=%u\n", (unsigned)g_tetra_dl.ann_seq,
+                   (unsigned)g_tetra_dl.target_hz, (unsigned)g_tetra_dl.call_id);
     } else if (strcmp(line, "msgs") == 0) {
         cmd_msgs();
     } else if (strcmp(line, "ls") == 0) {
@@ -543,7 +569,7 @@ static void handle_line(char* line) {
         vTaskDelay(pdMS_TO_TICKS(100));
         app_exit_to_launcher();
     } else if (*line) {
-        con_printf("#ERR unknown command '%s' (stat declog msgs mem menu gains freq mode gain ppm sq zoom vol key hold cap shot recfmt sdslog sdstest ls get rm exit)\n", line);
+        con_printf("#ERR unknown command '%s' (stat declog msgs mem menu gains freq mode gain ppm sq zoom vol key hold cap shot recfmt sdslog sdstest follow followtest ul ls get rm exit)\n", line);
     }
 }
 

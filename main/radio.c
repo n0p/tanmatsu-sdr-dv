@@ -25,6 +25,8 @@
 #include "app.h"
 #include "bsp/power.h"
 #include "decoder.h"
+#include "digi_app.h"
+#include "mode_ext.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_rtl_sdr.h"
@@ -38,6 +40,7 @@ static const char TAG[] = "radio";
 #define RAW_CARRY_MAX (STAGE1_MAX_TAPS + 8)
 #define S1_OUT_MAX    (READ_BYTES / 2 / 4 + 32)
 #define CH_OUT_MAX    (S1_OUT_MAX / 2 + 32)
+#define WFM_STEREO_MAX (S1_OUT_MAX / 6 + 16)
 
 app_settings_t g_set = {
     .freq_hz    = 391187500,
@@ -47,12 +50,14 @@ app_settings_t g_set = {
     .squelch_db = SQUELCH_OFF,
     .volume     = 0,
     .zoom       = false,
+    .tetra_follow = true,
 };
 app_status_t g_stat;
 snapshot_t   g_snap;
 scope_t      g_scope;
 
-const char* const mode_names[MODE_COUNT] = {"NFM", "AM", "LSB", "USB", "WFM", "DMR", "TETRA"};
+const char* const mode_names[MODE_COUNT] = {"NFM", "AM", "LSB", "USB", "WFM", "DMR", "TETRA", "APRS",
+                                            "NXDN", "P25", "D-STAR", "YSF"};
 
 int mode_from_name(const char* name) {
     for (int i = 0; i < MODE_COUNT; i++) {
@@ -90,6 +95,7 @@ static cf32_t  chf_out[CH_OUT_MAX];
 static float   fm_out[S1_OUT_MAX];
 static float   aud_f[CH_OUT_MAX];
 static int16_t aud_i[CH_OUT_MAX];
+static int16_t wfm_stereo[WFM_STEREO_MAX * 2];
 static int     snap_fill;
 static uint8_t  adc_lo = 255, adc_hi = 0;
 static uint32_t adc_clip, adc_seen;
@@ -133,6 +139,7 @@ static void dsp_setup(void) {
     cfir_design(&f_48k, 20000.0f / (float)IF_RATE_NARROW, 60.0f);
     cfir_design(&f_72k, 19000.0f / (float)IF_RATE_NARROW, 60.0f);
     rfir_design(&f_wfm_audio, 14000.0f / (float)IF_RATE_WIDE, 60.0f);
+    if (!wfm_app_init(IF_RATE_WIDE)) ESP_LOGW(TAG, "WFM stereo/RDS decoder unavailable");
 }
 
 // What each mode takes out of the spectrum. The display marks this band, and the channel filter of
@@ -157,6 +164,14 @@ void mode_band_hz(demod_mode_t mode, int32_t* lo, int32_t* hi) {
         case MODE_DMR:
             half = 6250;
             break;
+        case MODE_NXDN:
+        case MODE_DSTAR:
+            half = 3125;
+            break;
+        case MODE_P25:
+        case MODE_YSF:
+            half = 6250;
+            break;
         case MODE_TETRA:  // 25 kHz channel: 18 kHz symbol rate, root raised cosine with 35 % roll-off
             half = 12500;
             break;
@@ -171,7 +186,7 @@ void mode_band_hz(demod_mode_t mode, int32_t* lo, int32_t* hi) {
 
 static void dsp_set_mode(demod_mode_t mode) {
     float bw = 7500.0f;  // half width of the channel filter; only NFM, AM and DMR run through it
-    if (mode == MODE_NFM || mode == MODE_AM || mode == MODE_DMR) {
+    if (mode == MODE_NFM || mode == MODE_AM || mode == MODE_DMR || mode_is_digi_port(mode)) {
         int32_t lo, hi;
         mode_band_hz(mode, &lo, &hi);
         bw = (float)hi;
@@ -193,6 +208,7 @@ static void dsp_set_mode(demod_mode_t mode) {
     cfir_reset(&f_48k);
     cfir_reset(&f_72k);
     rfir_reset(&f_wfm_audio);
+    if (mode == MODE_WFM) wfm_app_reset();
     ssb_reset(&ssb);
     memset(&disc, 0, sizeof(disc));
     deemph_state = 0.0f;
@@ -232,6 +248,25 @@ static void emit_audio(int n) {
     cap_feed_s16(TAP_AUDIO, aud_i, n, AUDIO_RATE);
     if (squelch_open) rec_feed(aud_i, n);  // a recording skips what the squelch mutes
     audio_push(aud_i, n);
+}
+
+// WFM already delivers interleaved stereo; the recorder and the audio tap stay mono, so they get
+// the downmix while the codec gets both channels.
+static void emit_audio_stereo(int16_t* interleaved, int n) {
+    for (int i = 0; i < n; i++) {
+        int16_t l = interleaved[2 * i];
+        int16_t r = interleaved[2 * i + 1];
+        if (!squelch_open) {
+            l = 0;
+            r = 0;
+        }
+        interleaved[2 * i]     = l;
+        interleaved[2 * i + 1] = r;
+        aud_i[i]               = (int16_t)(((int32_t)l + (int32_t)r) / 2);
+    }
+    cap_feed_s16(TAP_AUDIO, aud_i, n, AUDIO_RATE);
+    if (squelch_open) rec_feed(aud_i, n);
+    audio_push_stereo(interleaved, n);
 }
 
 static void scope_real(const float* x, int n) {
@@ -317,6 +352,11 @@ static void process_block(demod_mode_t mode, int new_bytes) {
         cap_feed_f32(TAP_FM, fm_out, n1, 32767.0f / 3.14159265f, IF_RATE_WIDE);
         scope_real(fm_out, n1);
         int na = rfir_run(&f_wfm_audio, fm_out, n1, aud_f);
+        int nf = wfm_app_process(fm_out, n1, wfm_stereo, WFM_STEREO_MAX);
+        if (nf > 0) {
+            emit_audio_stereo(wfm_stereo, nf);
+            return;
+        }
         // 75 kHz deviation -> 1.636 rad/sample at 288 kHz; 50 us de-emphasis.
         for (int i = 0; i < na; i++) {
             deemph_state += 0.3408f * (aud_f[i] * (0.6f / 1.636f) - deemph_state);
@@ -374,12 +414,20 @@ static void process_block(demod_mode_t mode, int new_bytes) {
     }
 
     for (int i = 0; i < n3; i++) fm_out[i] = fmdisc_run(&disc, chf_out[i]);
+    if (mode == MODE_APRS) aprs_app_feed(fm_out, n3);  // before de-emphasis: packet radio has none
     cap_feed_f32(TAP_FM, fm_out, n3, 32767.0f / 3.14159265f, CH_RATE_48K);
     scope_real(fm_out, n3);
 
     if (mode == MODE_DMR) {
         int64_t td = esp_timer_get_time();
         dec_dmr_feed(fm_out, n3);
+        dec_us += esp_timer_get_time() - td;
+        return;
+    }
+
+    if (mode_is_digi_port(mode)) {
+        int64_t td = esp_timer_get_time();
+        digi_app_feed(mode, fm_out, n3);
         dec_us += esp_timer_get_time() - td;
         return;
     }
@@ -574,6 +622,12 @@ static void radio_task(void* arg) {
     esp_err_t err = bsp_power_set_usb_host_boost_enabled(true);
     if (err != ESP_OK) ESP_LOGW(TAG, "could not enable USB host power: %s", esp_err_to_name(err));
     vTaskDelay(pdMS_TO_TICKS(300));
+    bool boost = false;
+    esp_err_t boost_err = bsp_power_get_usb_host_boost_enabled(&boost);
+    ESP_LOGI(TAG, "USB host boost: %s (read %s)", boost ? "on" : "off", esp_err_to_name(boost_err));
+    if (boost_err != ESP_OK || !boost) {
+        ESP_LOGW(TAG, "USB host power is not on; an RTL-SDR on the USB-A port cannot enumerate");
+    }
 
     esp_rtl_sdr_config_t cfg;
     esp_rtl_sdr_config_default(&cfg);
@@ -649,10 +703,15 @@ static void radio_task(void* arg) {
 static void* usb_reserve[USB_RESERVE_COUNT];
 
 void radio_reserve_memory(void) {
+    int reserved = 0;
     for (int i = 0; i < USB_RESERVE_COUNT; i++) {
         usb_reserve[i] = heap_caps_aligned_alloc(64, USB_RESERVE_BYTES, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
         if (usb_reserve[i] == NULL) ESP_LOGW(TAG, "USB buffer reservation %d failed", i);
+        else reserved++;
     }
+    ESP_LOGI(TAG, "USB buffers reserved: %d/%d, DMA free %u, largest %u", reserved, USB_RESERVE_COUNT,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA));
 }
 
 static void usb_reserve_release(void) {

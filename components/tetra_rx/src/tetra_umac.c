@@ -44,6 +44,7 @@ void tetra_umac_reset(struct tetra_rx *rx)
 	memset(rx->um_enc, TETRA_RX_ENC_UNKNOWN, sizeof(rx->um_enc));
 	memset(rx->ts_enc, TETRA_RX_ENC_UNKNOWN, sizeof(rx->ts_enc));
 	memset(rx->tn_use, 0, sizeof(rx->tn_use));
+	memset(&rx->nwrk, 0, sizeof(rx->nwrk));
 	rx->sid_valid = 0;
 	rx->st.sysinfo_valid = 0;
 	memset(rx->st.slot, 0, sizeof(rx->st.slot));
@@ -269,6 +270,8 @@ static void rx_tm_sdu(struct tetra_rx *rx, const struct mac_info *mi, uint8_t *s
 	tetra_rx_event_t *ev = tetra_rx_ev_begin(rx);
 	tetra_rx_ev_signal_t *s = &ev->u.signal;
 	struct tetra_llc_pdu lpp;
+	const uint8_t *nwrk = NULL;   /* D-NWRK-BROADCAST TL-SDU, parsed after the event */
+	unsigned int nwrk_len = 0;
 
 	s->mac_pdu = mi->mac_pdu;
 	s->lchan = mi->lchan;
@@ -347,6 +350,13 @@ static void rx_tm_sdu(struct tetra_rx *rx, const struct mac_info *mi, uint8_t *s
 		if (lpp.tl_sdu_len >= 6) {
 			s->pdu_type = (uint8_t) bits_to_uint(lpp.tl_sdu + 3, 3);
 			s->pdu_name = tetra_get_mle_pdut_name(s->pdu_type, 0);
+			/* The neighbour list is not part of the signal event:
+			 * it gets its own TETRA_RX_EV_NEIGHBOURS, emitted after
+			 * this one (a broadcast replaces the cached list). */
+			if (s->pdu_type == TMLE_PDUT_D_NWRK_BROADCAST) {
+				nwrk = lpp.tl_sdu;
+				nwrk_len = lpp.tl_sdu_len;
+			}
 		}
 		break;
 	default:
@@ -354,6 +364,8 @@ static void rx_tm_sdu(struct tetra_rx *rx, const struct mac_info *mi, uint8_t *s
 	}
 out:
 	tetra_rx_emit(rx, TETRA_RX_EV_SIGNAL);
+	if (nwrk)
+		tetra_mle_nwrk_parse(rx, nwrk, nwrk_len);
 }
 
 /* ---- fragments ----------------------------------------------------------- */

@@ -96,6 +96,11 @@ void tetra_rx_get_status(const tetra_rx_t *rx, tetra_rx_status_t *st)
 	st->train_ber = m->ber;
 }
 
+void tetra_rx_get_neighbours(const tetra_rx_t *rx, tetra_rx_neighbours_t *out)
+{
+	*out = rx->nwrk;
+}
+
 /* ---- events ---------------------------------------------------------------- */
 
 tetra_rx_event_t *tetra_rx_ev_begin(struct tetra_rx *rx)

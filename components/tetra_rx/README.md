@@ -13,6 +13,7 @@ tetra_rx_config_t cfg = { .event_cb = on_event, .user = ctx, .flags = 0 };
 tetra_rx_t *rx = tetra_rx_create(&cfg);          /* the only allocation */
 tetra_rx_process_cf32(rx, iq, n_complex);        /* or tetra_rx_process_cs16 */
 tetra_rx_get_status(rx, &st);                    /* same task, or from the callback */
+tetra_rx_get_neighbours(rx, &nb);                /* neighbour cells of the last broadcast */
 n = tetra_rx_get_constellation(rx, pts, 256);    /* last symbols as the detector sees them */
 tetra_rx_reset(rx);                              /* after retuning */
 tetra_rx_destroy(rx);
@@ -37,6 +38,7 @@ are valid during the call only):
 | `SIGNAL` | one MAC PDU: MAC-RESOURCE (address, encryption mode, channel allocation, slot grant), MAC-FRAG/END reassembled, MAC-BROADCAST; LLC type and FCS result; MLE protocol discriminator; CMCE (D-SETUP, D-CONNECT, D-TX GRANTED/CEASED, D-RELEASE, D-SDS-DATA incl. text, D-STATUS, ...) decoded; MM and the other protocols to PDU type; the raw SDU bits are always attached |
 | `TRAFFIC` | TCH/S slot: 2 x 137 codec bits, bad frame indicators, stolen flags, usage marker, encryption state, type-4 soft bits |
 | `BLOCK`, `BURST` | raw type-1 blocks / demodulated slots (opt-in, diagnostics) |
+| `NEIGHBOURS` | D-NWRK-BROADCAST: the neighbour cells (CA id, main carrier and DL frequency, location area, cell load, reselection/synchronised flags, MCC/MNC, MS TX power, RXLEV_ACCESS_MIN, subscriber class, BS service details, timeshare/security, TDMA frame offset), the cell re-select parameters and the TETRA network time, when the PDU has them. A broadcast replaces the cached list; copy it with `tetra_rx_get_neighbours()` |
 
 `tetra_rx_status_t`: lock, carrier offset (Hz), sample clock offset (ppm),
 level, SNR, training sequence BER, per-channel CRC ok/fail counters, cell
@@ -62,6 +64,7 @@ prints, asserts or aborts; after `tetra_rx_create` it never allocates.
 | soft-decision Viterbi (16 states, RCPC and TCH/S) and RM(30,14) decoder | `src/tetra_viterbi.c`, `src/tetra_lmac.c` | new (osmo-tetra uses libosmocore, not vendored) |
 | upper MAC: PDU walk, fragment reassembly, LLC, FCS, MLE | `src/tetra_umac.c` + osmo-tetra `tetra_*_pdu.c` | new, PDU header parsers and name tables from osmo-tetra |
 | CMCE element parser, SDS text | `src/tetra_cmce.c` | new |
+| D-NWRK-BROADCAST neighbour cells: O-bit/P-bit parser, exact-consumption check, cache and event | `src/tetra_nwrk.c` | new, layout from EN 300 392-2 18.4.1.4.1 / 18.5.17 / Annex E.2.1 |
 | TCH/S channel decoder | `src/tetra_tch.c` + osmo-tetra `tch_reordering.c` | new, reordering table from osmo-tetra (two table errors fixed) |
 
 All state is in one `struct tetra_rx`; the hot path is float only.

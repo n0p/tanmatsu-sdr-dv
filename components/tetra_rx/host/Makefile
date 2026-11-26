@@ -28,7 +28,7 @@ LIB_OBJ := $(patsubst $(TOP)/%.c,$(B)/lib/%.o,$(LIB_SRC))
 
 HOST_COMMON := dsp_util.c tetra_gen.c print_events.c
 HOST_OBJ := $(patsubst %.c,$(B)/%.o,$(HOST_COMMON))
-PROGS := $(B)/tetra_rx_file $(B)/test_unit $(B)/test_e2e $(B)/bench
+PROGS := $(B)/tetra_rx_file $(B)/test_unit $(B)/test_e2e $(B)/test_nwrk $(B)/bench
 
 all: $(PROGS)
 
@@ -46,9 +46,10 @@ $(B)/libtetra_rx.a: $(LIB_OBJ)
 $(B)/%: $(B)/%.o $(HOST_OBJ) $(B)/libtetra_rx.a
 	$(CC) -o $@ $^ -lm
 
-test: $(B)/test_unit $(B)/test_e2e
+test: $(B)/test_unit $(B)/test_e2e $(B)/test_nwrk
 	$(B)/test_unit
 	$(B)/test_e2e
+	$(B)/test_nwrk
 
 bench: $(B)/bench
 	$(B)/bench

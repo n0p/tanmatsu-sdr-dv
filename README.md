@@ -1,15 +1,20 @@
-# Tanmatsu SDR — RTL-SDR receiver with DMR and TETRA decoding
+# Tanmatsu SDR — RTL-SDR receiver with DMR, TETRA and OpenRTX digital modes
 
 An SDR receiver app for the [Tanmatsu](https://docs.tanmatsu.cloud) (ESP32-P4). An RTL-SDR dongle
 goes into the USB-A host port; the app shows a spectrum and waterfall, demodulates NFM / AM / SSB /
-WFM and decodes two digital modes on the device itself:
+WFM and decodes the digital modes on the device itself:
 
 | Mode | What it does |
 |---|---|
-| NFM, AM, WFM | analogue audio |
+| NFM, AM, WFM | analogue audio; WFM is stereo with RDS |
 | LSB, USB | single sideband, audio 0.3 – 2.7 kHz with AGC, tuning in 10 Hz steps |
 | DMR | repeater, hotspot, simplex and direct mode signals: colour code, both timeslots, talk group and source IDs, talker alias, CSBK, text and status messages (Motorola, Hytera and ETSI short data formats), encryption flag, and voice (AMBE+2 decoded to the speaker) |
-| TETRA | TMO downlink: cell identity (MCC / MNC / colour code / location area), main carrier, air-encryption flag, what each of the four timeslots is used for, and the clear signalling: call set-up and release, SDS text and status messages, mobility management. Voice of clear calls if the build includes the ETSI speech codec, which is opt-in (see [TETRA voice](#tetra-voice)). |
+| TETRA | TMO downlink: cell identity (MCC / MNC / colour code / location area), main carrier, air-encryption flag, what each of the four timeslots is used for, and the clear signalling: call set-up and release, SDS text and status messages, mobility management. Voice of clear calls if the build includes the ETSI speech codec, which is opt-in (see [TETRA voice](#tetra-voice)). Fn+U switches to the uplink receiver: burst type, training sequence, block CRC, channel-decoded blocks and full-slot TCH/S audio when the ETSI codec is built in. |
+| APRS | 1200 Bd AFSK (Bell 202) packet receiver; positions, messages, status and weather go to the message log |
+| NXDN48 | 4FSK receiver: frame sync, LICH, SACCH with CRC-6, AMBE+2 voice frames and the AMBE+2 decoder |
+| P25 Phase 1 | C4FM receiver: NID BCH correction, LDU1/LDU2, link control, TSBK and the 88-bit IMBE frames with the IMBE decoder |
+| D-STAR | GMSK DV receiver: coded header with callsigns, 72-bit AMBE voice frames with the AMBE 3600x2400 decoder, slow-data text and D-PRS |
+| YSF | C4FM System Fusion receiver: FICH, callsigns, text messages and AMBE+2 voice slots with the AMBE+2 decoder |
 
 This is a new app, not a continuation of the "Tanmatsu SDR" app in the app store
 (`fi.oh1w.tanmatsu-sdr`): that one has no public source. It uses the same USB driver,
@@ -23,8 +28,10 @@ name (`com.github.n0p.sdr-dv`, "SDR DMR/TETRA").
 | LEFT / RIGHT | tune by one step (hold to repeat) |
 | UP / DOWN | change the step (10 Hz … 1 MHz) |
 | `0`-`9` `.` then RETURN | enter a frequency in MHz (ESC cancels) |
-| TAB / Fn+TAB | next / previous mode (Shift+TAB works too) |
-| `N` `A` `L` `U` `W` `D` `T` | NFM / AM / LSB / USB / WFM / DMR / TETRA |
+| TAB or F2 → Mode | mode picker: UP / DOWN choose, RETURN sets, ESC or TAB closes; includes NXDN, P25, D-STAR and YSF |
+| `N` `A` `L` `U` `W` `D` `T` | direct shortcuts: NFM / AM / LSB / USB / WFM / DMR / TETRA |
+| `P` | APRS |
+| Fn+U | TETRA: the uplink of the cell, and back (uplink bursts and blocks; full-slot TCH/S plays when the ETSI codec is built in; see [TETRA follow](#tetra-follow)) |
 | `+` / `-` | RF gain up / down (from automatic: one step from the last manual gain) |
 | `G` | automatic gain on / off |
 | F3 (yellow square) or `M`, then `0`-`9` | load a memory of the current bank |
@@ -34,7 +41,7 @@ name (`com.github.n0p.sdr-dv`, "SDR DMR/TETRA").
 | SPACE | NFM, AM, LSB, USB, WFM: squelch on / off. DMR, TETRA: which timeslot is heard, AUTO → 1 → 2 (→ 3 → 4) → AUTO |
 | `S` | squelch level: `+` / `-` now move the level, `S` again gives them back to the gain |
 | F2 (orange triangle) | [settings](#settings) |
-| F4 (green circle) | all keys on one screen |
+| F4 (green circle) | the key list; UP / DOWN scroll when it does not fit, F4 or ESC closes |
 | F5 (blue trilobe) | the [messages](#messages) received last; UP / DOWN scroll, F5 or ESC closes |
 | F6 (purple rhombus) | [record](#recording) the audio to the SD card; F6 again stops |
 | Fn+F6 | [screenshot](#screenshots) to the SD card |
@@ -55,6 +62,10 @@ F2 opens the settings in the lower part of the screen, in three columns; the spe
 visible and follows every change at once. UP / DOWN select, LEFT / RIGHT or `+` / `-` change, F2
 or ESC closes.
 
+The mode picker is an overlay over the spectrum and the panel. RETURN applies the mode and closes
+it; ESC or TAB closes it without changing anything. The spectrum, waterfall, scale and panel
+underneath are redrawn when the overlay goes away.
+
 | Setting | Values |
 |---|---|
 | Freq. corr. | -200 … +200 ppm, the error of the dongle's crystal |
@@ -62,8 +73,9 @@ or ESC closes.
 | Squelch | off, -100 … 0 dBFS |
 | Step | tuning step, 10 Hz … 1 MHz |
 | Span | of the spectrum: wide / narrow |
-| Mode | NFM … TETRA |
+| Mode | opens the mode picker (see [Keys](#keys)) |
 | DMR slot, TETRA slot | AUTO or one timeslot (see [Timeslots](#timeslots)) |
+| TETRA follow | on / off: move to the traffic carrier a call announces (see [TETRA follow](#tetra-follow)) |
 | Mem. bank | 0 … 9 |
 | Rec. format | Opus 16k, Opus 32k, WAV ADPCM (see [Recording](#recording)) |
 | SDS log | off / to SD card: write the received [messages](#messages) to a file |
@@ -73,8 +85,9 @@ or ESC closes.
 The red line in the middle of the spectrum is the tuned frequency. The amber band around it, with
 its bar on the frequency scale and the two lines down the waterfall, is the part of the spectrum
 the current mode demodulates: 15 kHz in NFM, 10 kHz in AM, 12.5 kHz in DMR, 25 kHz in TETRA,
-200 kHz in WFM. In LSB and USB the red line is the suppressed carrier and the band is the audio
-pass band beside it, 0.3 to 2.7 kHz below or above. A signal is tuned in when it fills the band.
+6.25 kHz in NXDN and D-STAR, 12.5 kHz in P25 and YSF, 200 kHz in WFM. In LSB and USB the red line is
+the suppressed carrier and the band is the audio pass band beside it, 0.3 to 2.7 kHz below or above.
+A signal is tuned in when it fills the band.
 
 ### Squelch
 
@@ -96,6 +109,27 @@ being heard (`VOICE (audio)` in DMR, `AUDIO` in TETRA) and, in DMR, the one that
 (`VOICE (muted)`). All timeslots are decoded and shown either way. The selection is kept per mode.
 For DMR signals that come from a mobile rather than a repeater or hotspot the real slot number
 cannot be known; the two slots are then numbered in order of appearance.
+
+### TETRA follow
+
+A trunked TETRA cell announces, in the set-up of a call, the traffic carrier the call will use.
+With the **TETRA follow** setting on (the default), the receiver moves there by itself when the
+same clear speech call is announced twice, shows `FLW` next to the frequency and marks the
+frequency in amber. Tuning by hand takes over again: any change of frequency, or ESC, ends the
+follow (ESC goes back to the main carrier). The panel keeps showing the cell and the traffic while
+the call runs; four seconds without a frame on the traffic carrier, and the receiver returns to the
+main carrier on its own.
+
+Follow only acts in TETRA mode and only for calls the cell announces. An encrypted call, a call on
+the main carrier or a call whose set-up was not heard twice in a row is not followed.
+
+Fn+U tunes the uplink of the cell (the frequency SYSINFO publishes) and Fn+U again goes back. On
+the uplink the decoder switches to `components/tetra_ul`: it shows the burst type and training
+sequence, the block CRC, and the payload of the blocks it can channel-decode (SCH/HU, SCH/F,
+SCH/HD and full-slot TCH/S). The scrambling code comes from the downlink cell broadcast, so tune to
+the downlink once before going up. Full-slot TCH/S goes through the same optional ETSI speech
+decoder as the downlink; half-slot speech is not decoded. Without the codec archive there is
+nothing to hear, and the uplink is only useful for checking the duplex spacing and burst structure.
 
 ### Memories
 
@@ -307,12 +341,34 @@ RTL2832U 1.152 MS/s, 8 bit IQ, tuned 288 kHz below the channel
   -> FIR, /2                          72 kHz    TETRA (4 samples per symbol -> tetra_rx)
 ```
 
+The DMR, NXDN48, P25, D-STAR and YSF receivers take the same 48 kHz FM discriminator stream;
+APRS taps it before de-emphasis, because packet radio is sent without pre-emphasis. WFM keeps the
+288 kHz multiplex and hands it to `components/wfm_rds` for stereo and RDS.
+
 - `main/` — board bring-up and keys (`main.c`), USB / tuner control and the DSP task (`radio.c`,
   `dsp.c`), audio output (`audio.c`), display (`ui.c`), the glue between the decoders and the
-  screen (`decoder.c`), the recorder (`rec.c`: SD card, file, task; `recfmt.c`: resampler, Opus
+  screen (`decoder.c`, `digi_app.c` for NXDN / P25 / D-STAR / YSF, `aprs_app.c`, `wfm_app.c`),
+  TETRA call following (`follow.c`), the call history (`calllog.c`), the mode names and order
+  (`mode_ext.c`), the recorder (`rec.c`: SD card, file,
+  task; `recfmt.c`: resampler, Opus
   in Ogg, ADPCM in WAV), the message list and its file (`msglog.c`), screenshots (`shot.c`: PNG
   with the deflate coder in the P4's ROM), the LEDs (`leds.c`), development console (`console.c`,
   `capture.c`).
+- `components/aprs_rx/` — 1200 Bd Bell 202 AFSK / AX.25 packet receiver: demodulator, HDLC framing,
+  CRC and the APRS information fields. Portable, with host tests; see its README.
+- `components/wfm_rds/` — FM stereo multiplex decoder (pilot, DSB-SC difference channel,
+  50 µs de-emphasis) and RDS group decoder. Portable, with host tests; see its README.
+- `components/nxdn_rx/`, `components/p25_rx/`, `components/dstar_rx/`, `components/ysf_rx/` —
+  the NXDN48, P25 Phase 1, D-STAR DV and System Fusion receive chains, ported from OpenRTX
+  `c62/mega`. They stop at channel frames; `main/digi_app.c` feeds the matching vocoder.
+  Portable, with host tests; see their READMEs.
+- `components/dmr_vocoder/` — AMBE+2 3600x2450 decoder (decode only, one static
+  instance, no heap, no libm), ported from OpenRTX `lib/dmr_vocoder`. Used by NXDN and by the
+  V/D mode 1 and 2 slots of YSF.
+- `components/imbe_vocoder/` — IMBE 7200x4400 decoder for P25 Phase 1, ported from OpenRTX
+  `lib/imbe_vocoder`.
+- `components/dstar_vocoder/` — AMBE 3600x2400 decoder for D-STAR DV, ported from OpenRTX
+  `lib/dstar_vocoder`, with the 72-bit air-frame Golay/PN front end.
 - `components/dmr_rx/` — DMR receiver library: 4FSK demodulator, sync search, BPTC / Golay /
   Hamming / RS / trellis FEC, link control, CSBK, talker alias, AMBE+2 decoder. Portable, with
   host tests; see its README.
@@ -321,6 +377,11 @@ RTL2832U 1.152 MS/s, 8 bit IQ, tuned 288 kHz below the channel
   CMCE / MM parsing. Based on [osmo-tetra](https://osmocom.org/projects/tetra), reworked for a
   small fixed memory footprint and single-precision arithmetic. Portable, with host tests; see its
   README.
+- `components/tetra_ul/` — TETRA uplink receiver library, phase 1: burst acquisition on the uplink
+  training sequences, π/4-DQPSK demodulation, and channel decoding of SCH/HU, SCH/F, SCH/HD and
+  full-slot TCH/S. The demodulator is ported from OpenRTX `TetraDemod.c`; full-slot speech is
+  handed to `components/tetra_codec`, but there is no upper MAC and no half-slot speech. Portable,
+  with host tests; see its README.
 - `components/tetra_codec/` — wrapper that builds the ETSI reference speech decoder from the
   archive, if present (see above).
 - `components/esp_rtl_sdr/` — the RTL2832U USB host driver, v0.9.6, unmodified.
@@ -330,9 +391,12 @@ RTL2832U 1.152 MS/s, 8 bit IQ, tuned 288 kHz below the channel
 Measured on the Tanmatsu (ESP32-P4 at 360 MHz) with the display running at 30 fps: the DSP core is
 about 60 % busy in TETRA mode (65 % while a voice call is decoded) and 70 % in DMR mode during a
 call, of which the decoder itself takes a quarter to a third of the core; SSB takes about 40 %.
-No samples are dropped. Both decoders keep their state in internal RAM (about 50 KB of it stays
-free); PSRAM holds only the audio buffer. Encoding a recording takes 5.7 ms of the other core
-per 20 ms of audio for Opus 16k, 3.2 ms for Opus 32k, at encoder complexity 3.
+No samples are dropped. The DMR and TETRA downlink decoder states are allocated in PSRAM, not in
+internal RAM: the USB host needs a large block of DMA-capable internal memory before it can
+enumerate the dongle, and keeping those states internal made that allocation fail. PSRAM also holds
+the audio buffer. The uplink receiver and the APRS receiver are allocated only when they are used,
+which leaves the internal DMA pool free at start-up. Encoding a recording takes 5.7 ms of the other
+core per 20 ms of audio for Opus 16k, 3.2 ms for Opus 32k, at encoder complexity 3.
 
 In the SSB modes the dongle is only retuned when the wanted frequency is more than 5 kHz from where
 it stands; in between, the 10 Hz steps are done in software and nothing is interrupted. The USB
@@ -359,6 +423,9 @@ tools/tsdr.py get <name> -o file.opus      # fetch one; <name> as ls prints it, 
 tools/tsdr.py cmd "rm <name>"              # delete one, or a folder that is empty
 tools/tsdr.py cmd msgs                     # the message list of F5
 tools/tsdr.py cmd "sdslog 1"               # the SDS log setting, 0 or 1
+tools/tsdr.py cmd "follow 1"               # the TETRA follow setting, 0 or 1
+tools/tsdr.py cmd "followtest 391887500 42"  # made-up call announcement; twice with the same frequency: follow
+tools/tsdr.py cmd ul                       # the Fn+U toggle
 tools/tsdr.py cmd "sdstest 214 7 Hello"    # put a made-up message in the list (MCC, MNC, text; MCC 0: no network)
 tools/tsdr.py cap fm 3000 -o x.s16         # record a tap: raw | if | ch | fm | audio
 tools/tsdr.py cap fm 3000 --trig -40 ...   # ... starting when the channel exceeds -40 dBFS
@@ -369,8 +436,11 @@ tools/tsdr.py cmd "key fn-f6"              # ... or to the SD card, as the key d
 Captures can be replayed through the decoders on the PC (`components/dmr_rx/host`,
 `components/tetra_rx/host`); `testdata/` holds a few off-air recordings made this way.
 `tests/test_dsp.c` checks the decimation chain on the host, `tests/test_ssb.c` the SSB demodulator
-(pass band, sideband rejection, AGC), `tests/test_rec.c` writes a file in each recording format
-with the code the firmware uses, to be checked with `opusinfo`, `opusdec` and `ffmpeg`.
+(pass band, sideband rejection, AGC), `tests/test_follow.c` the TETRA call-follow decisions,
+`tests/test_aprs_app.c` the APRS glue, `tests/test_wfm_app.c` the stereo / RDS glue,
+`tests/test_calllog.c` the call history and `tests/test_rec.c` writes a file in each recording format
+with the code the firmware uses, to be checked with `opusinfo`, `opusdec` and `ffmpeg`. Each new
+receiver also has its own host test under `components/<name>/host/`.
 
 ## Limits
 
@@ -381,9 +451,10 @@ with the code the firmware uses, to be checked with `opusinfo`, `opusdec` and `f
 - TETRA voice needs the ETSI codec archive at build time (see [TETRA voice](#tetra-voice)). One
   timeslot at a time goes to the speaker (see [Timeslots](#timeslots)). A speech frame whose slot
   was half stolen for signalling is concealed rather than decoded.
-- TETRA: downlink of trunked mode (TMO) only. No direct mode (DMO), no uplink, and calls are not
-  followed to another carrier: a call that the control channel assigns elsewhere is shown with its
-  carrier and timeslot, and you tune there by hand.
+- TETRA: downlink of trunked mode (TMO) plus a phase-1 uplink receiver. No direct mode (DMO). A
+  call that the control channel assigns elsewhere is followed to its traffic carrier (see
+  [TETRA follow](#tetra-follow)). Fn+U switches to the uplink: bursts and channel-decoded blocks;
+  full-slot TCH/S makes audio when the ETSI codec is built in, half-slot speech does not.
 - Encrypted traffic, DMR or TETRA, is detected and flagged, never decrypted.
 - Recording, message log, screenshots: SD cards with FAT16 / FAT32 only. The file name and the
   tags of a recording keep the frequency and mode it started with, also if you tune elsewhere
@@ -402,6 +473,15 @@ with the code the firmware uses, to be checked with `opusinfo`, `opusdec` and `f
 - DMR: voice only for AMBE+2 (the standard vocoder). One timeslot at a time goes to the speaker.
   Of the data services only text and status messages are read; IP data is shown as what it is
   (ports, length), not interpreted.
+- NXDN, P25, D-STAR and YSF are phase 1: they demodulate, correct FEC, show the frame type,
+  identity and counters, and hand the channel frames to the AMBE+2, IMBE or AMBE 3600x2400 decoder,
+  so they make audio. There is no transmit side. The ports come from OpenRTX branch `c62/mega`;
+  the receivers keep its GPL-3.0-or-later headers and the vocoders its GPL-2.0-or-later ones.
+- TETRA neighbour cells from D-NWRK-BROADCAST are parsed and cached by `components/tetra_rx`
+  (`tetra_rx_get_neighbours()`); the panel shows the count and the log the first cell, but the UI
+  does not use the list for roaming yet. The uplink receiver (`components/tetra_ul`) is wired to
+  Fn+U and decodes the phase-1 blocks; full-slot TCH/S goes to the ETSI codec, but there is no
+  upper MAC and no half-slot speech.
 
 ## Licence
 
@@ -411,6 +491,15 @@ AGPL-3.0 (see `LICENSE`). This follows from the parts it is built on:
 - `tetra_rx` — AGPL-3.0-or-later, derived from osmo-tetra (AGPL-3.0-or-later).
 - `dmr_rx` — AGPL-3.0-only, with FEC code from MMDVMHost (GPL-2.0-or-later) and the vocoder from
   mbelib / dsd (ISC) in `third_party/`.
+- `nxdn_rx`, `p25_rx`, `dstar_rx`, `ysf_rx` — GPL-3.0-or-later, ports of the OpenRTX
+  `c62/mega` receive PHY (Copyright OpenRTX Contributors). Combined with this AGPL-3.0-only
+  application under GPLv3 §13; the original SPDX headers stay in the ported files.
+- `aprs_rx`, `wfm_rds` — AGPL-3.0-only, written for this application.
+- `tetra_ul` — AGPL-3.0-or-later, with the per-burst demodulator ported from OpenRTX
+  `TetraDemod.c` (GPL-3.0-or-later), combined under GPLv3 §13.
+- `dmr_vocoder`, `imbe_vocoder`, `dstar_vocoder` — GPL-3.0-or-later wrappers around decoder
+  cores ported from mbelib-neo (GPL-2.0-or-later); combined under GPLv3 §13. The SPDX headers of
+  the ported files stay in place.
 - `opus` — libopus, BSD 3-clause (`components/opus/libopus/COPYING`).
 
 The TETRA speech codec, when built in, is ETSI's copyrighted reference code and is not covered by

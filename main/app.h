@@ -26,6 +26,11 @@ typedef enum {
     MODE_WFM,
     MODE_DMR,
     MODE_TETRA,
+    MODE_APRS,
+    MODE_NXDN,
+    MODE_P25,
+    MODE_DSTAR,
+    MODE_YSF,
     MODE_COUNT,
 } demod_mode_t;
 
@@ -35,6 +40,12 @@ int mode_from_name(const char* name);
 
 static inline bool mode_is_ssb(demod_mode_t m) {
     return m == MODE_LSB || m == MODE_USB;
+}
+
+// The OpenRTX-derived receivers (main/digi_app.c). They are digital, but unlike DMR/TETRA they have
+// no timeslot or vocoder yet, so mode_is_digital() stays limited to the two native stacks.
+static inline bool mode_is_digi_port(demod_mode_t m) {
+    return m == MODE_NXDN || m == MODE_P25 || m == MODE_DSTAR || m == MODE_YSF;
 }
 
 typedef enum {
@@ -62,8 +73,9 @@ typedef struct {
     // slot number (DMR 1..2, TETRA 1..4).
     volatile int          dmr_slot;
     volatile int          tetra_slot;
-    volatile int          rec_format;  // rec_format_t (recfmt.h) of the next recording
-    volatile bool         sds_log;     // received messages are also written to the SD card
+    volatile bool         tetra_follow;  // move to the traffic carrier a TETRA call announces
+    volatile int          rec_format;    // rec_format_t (recfmt.h) of the next recording
+    volatile bool         sds_log;       // received messages are also written to the SD card
 } app_settings_t;
 
 #define SQUELCH_OFF     (-200)
@@ -98,6 +110,29 @@ typedef struct {
 
 extern app_settings_t g_set;
 extern app_status_t   g_stat;
+
+// ---- TETRA call following ----------------------------------------------------------------------
+// What the decoder hears about the cell's traffic carriers. The DSP task writes it; the UI task
+// polls it once per frame.
+typedef struct {
+    volatile uint32_t ann_seq;     // bumped for every speech call announcement
+    volatile uint32_t target_hz;   // traffic carrier of that call
+    volatile uint32_t main_hz;     // main carrier of the cell (SYSINFO)
+    volatile uint32_t ul_freq_hz;  // uplink of the main carrier (SYSINFO), 0 if unknown
+    volatile uint16_t call_id;
+    volatile bool     speech;       // the announcement is a clear speech call
+    volatile uint32_t activity_ms;  // esp_timer time of the last traffic frame on the tuned carrier
+} tetra_dl_t;
+extern tetra_dl_t g_tetra_dl;
+
+// The follow that is running, for the screen: active, where it came from and where it is.
+typedef struct {
+    volatile bool     active;
+    volatile uint32_t home_hz;
+    volatile uint32_t target_hz;
+    volatile uint16_t call_id;
+} app_follow_t;
+extern app_follow_t g_follow;
 
 // ---- Radio / DSP task (radio.c) ------------------------------------------------------------------
 void radio_reserve_memory(void);  // call before the rest of the app allocates
@@ -171,6 +206,7 @@ void cap_feed_s16(tap_t tap, const int16_t* data, int n, uint32_t rate);
 // ---- Audio (audio.c) -----------------------------------------------------------------------------
 void audio_init(void);
 void audio_push(const int16_t* mono, int n);  // 48 kHz mono, from the DSP task
+void audio_push_stereo(const int16_t* interleaved, int n);  // 48 kHz L,R pairs, from the DSP task
 void audio_apply_volume(void);                // re-reads g_set.volume (and the headphone jack)
 
 typedef struct {
@@ -304,6 +340,7 @@ typedef enum {
     MENU_MODE,
     MENU_DMR_SLOT,
     MENU_TETRA_SLOT,
+    MENU_TETRA_FOLLOW,
     MENU_BANK,
     MENU_REC_FORMAT,
     MENU_SDS_LOG,
@@ -311,12 +348,17 @@ typedef enum {
 } menu_item_t;
 extern volatile bool g_menu_open;
 extern volatile int  g_menu_sel;
+extern volatile bool g_mode_open;  // TAB: the mode picker covers the middle of the screen
+extern volatile int  g_mode_sel;
 void                 menu_item_text(int item, const char** label, char* value, size_t len);
 // Squelch adjustment (S): + and - move the squelch level instead of the gain until S is pressed again.
 extern volatile bool g_sq_adjust;
 extern volatile bool g_help_open;  // F4: the list of keys covers the spectrum
+extern volatile int  g_help_scroll;  // which rows of the key list are shown
 extern volatile bool g_msgs_open;  // F5: ... or the list of received messages,
 extern volatile int  g_msgs_scroll;  // which starts this many messages below the newest
+extern volatile bool g_calls_open;   // Fn+F5: the call history, in the same place
+extern volatile int  g_calls_scroll;  // which starts this many calls below the newest
 // One-line message shown in place of the key help for a few seconds.
 void                     app_notice(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 extern char              g_notice[96];
@@ -368,3 +410,4 @@ void app_set_freq(uint32_t hz);
 void app_set_mode(demod_mode_t mode);
 void app_set_gain_idx(int idx);
 void app_set_volume(int volume);
+void app_tetra_ul_toggle(void);  // Fn+U: the uplink of the TETRA cell, and back
