@@ -7,7 +7,7 @@
 #include <stdint.h>
 #include "dsp.h"
 
-#define APP_VERSION "0.1.1"
+#define APP_VERSION "0.2.0"
 
 // ---- Rates ---------------------------------------------------------------------------------------
 #define RTL_RATE      1152000u  // 28.8 MHz / 25, exact
@@ -31,6 +31,7 @@ typedef enum {
     MODE_P25,
     MODE_DSTAR,
     MODE_YSF,
+    MODE_M17,  // last: the modes before it keep their numbers in saved settings and memories
     MODE_COUNT,
 } demod_mode_t;
 
@@ -42,10 +43,11 @@ static inline bool mode_is_ssb(demod_mode_t m) {
     return m == MODE_LSB || m == MODE_USB;
 }
 
-// The OpenRTX-derived receivers (main/digi_app.c). They are digital, but unlike DMR/TETRA they have
-// no timeslot or vocoder yet, so mode_is_digital() stays limited to the two native stacks.
+// The receivers driven by main/digi_app.c (NXDN, P25, D-STAR and YSF ported from OpenRTX; M17 of
+// our own). They are digital, but unlike DMR/TETRA they have no timeslots, so mode_is_digital()
+// stays limited to the two native stacks.
 static inline bool mode_is_digi_port(demod_mode_t m) {
-    return m == MODE_NXDN || m == MODE_P25 || m == MODE_DSTAR || m == MODE_YSF;
+    return m == MODE_NXDN || m == MODE_P25 || m == MODE_DSTAR || m == MODE_YSF || m == MODE_M17;
 }
 
 typedef enum {

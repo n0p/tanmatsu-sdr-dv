@@ -15,11 +15,12 @@ WFM and decodes the digital modes on the device itself:
 | P25 Phase 1 | C4FM receiver: NID BCH correction, LDU1/LDU2, link control, TSBK and the 88-bit IMBE frames with the IMBE decoder |
 | D-STAR | GMSK DV receiver: coded header with callsigns, 72-bit AMBE voice frames with the AMBE 3600x2400 decoder, slow-data text and D-PRS |
 | YSF | C4FM System Fusion receiver: FICH, callsigns, text messages and AMBE+2 voice slots with the AMBE+2 decoder |
+| M17 | 4FSK receiver: link setup (callsigns, type, CAN), late entry from the LICH, META text, GNSS position and repeater/reflector callsigns, Codec 2 3200 and 1600 voice, packet mode with SMS to the message log, BERT mode (bit error rate before and after FEC, for tuning and receiver tests) |
 
 This is a new app, not a continuation of the "Tanmatsu SDR" app in the app store
 (`fi.oh1w.tanmatsu-sdr`): that one has no public source. It uses the same USB driver,
 [`esp-rtl-sdr`](https://github.com/hardcoreerik/esp-rtl-sdr), and installs next to it under its own
-name (`com.github.n0p.sdr-dv`, "SDR DMR/TETRA").
+name (`nl.tanmatsu.sdr-dv`, "SDR DMR/TETRA").
 
 ## Keys
 
@@ -28,7 +29,7 @@ name (`com.github.n0p.sdr-dv`, "SDR DMR/TETRA").
 | LEFT / RIGHT | tune by one step (hold to repeat) |
 | UP / DOWN | change the step (10 Hz … 1 MHz) |
 | `0`-`9` `.` then RETURN | enter a frequency in MHz (ESC cancels) |
-| TAB or F2 → Mode | mode picker: UP / DOWN choose, RETURN sets, ESC or TAB closes; includes NXDN, P25, D-STAR and YSF |
+| TAB or F2 → Mode | mode picker: UP / DOWN choose, RETURN sets, ESC or TAB closes; includes NXDN, P25, D-STAR, YSF and M17 |
 | `N` `A` `L` `U` `W` `D` `T` | direct shortcuts: NFM / AM / LSB / USB / WFM / DMR / TETRA |
 | `P` | APRS |
 | Fn+U | TETRA: the uplink of the cell, and back (uplink bursts and blocks; full-slot TCH/S plays when the ETSI codec is built in; see [TETRA follow](#tetra-follow)) |
@@ -85,7 +86,7 @@ underneath are redrawn when the overlay goes away.
 The red line in the middle of the spectrum is the tuned frequency. The amber band around it, with
 its bar on the frequency scale and the two lines down the waterfall, is the part of the spectrum
 the current mode demodulates: 15 kHz in NFM, 10 kHz in AM, 12.5 kHz in DMR, 25 kHz in TETRA,
-8 kHz in NXDN, 10 kHz in D-STAR, 12.5 kHz in P25, 25 kHz in YSF, 200 kHz in WFM (the digital modes
+8 kHz in NXDN, 10 kHz in D-STAR, 12.5 kHz in P25, 25 kHz in YSF, 11 kHz in M17, 200 kHz in WFM (the digital modes
 leave room for a transmitter up to 2 kHz off frequency). In LSB and USB the red line is
 the suppressed carrier and the band is the audio pass band beside it, 0.3 to 2.7 kHz below or above.
 A signal is tuned in when it fills the band.
@@ -320,7 +321,7 @@ make install && make run   # device in USB device mode (launcher: purple diamond
 The app is an AppFS application. Do not flash it as the main firmware.
 
 `make install` also copies `metadata/` (`metadata.json`, `icon16.png`, `icon32.png`, `icon64.png`) to
-`/int/apps/com.github.n0p.sdr-dv/` on the device, which is where the launcher takes the name and the
+`/sd/apps/nl.tanmatsu.sdr-dv/` on the device, which is where the launcher takes the name and the
 icon of the app from. The icons are made from `icon.png` with `make appicon` (ImageMagick).
 
 ### TETRA voice
@@ -342,13 +343,13 @@ RTL2832U 1.152 MS/s, 8 bit IQ, tuned 288 kHz below the channel
   -> FIR, /2                          72 kHz    TETRA (4 samples per symbol -> tetra_rx)
 ```
 
-The DMR, NXDN48, P25, D-STAR and YSF receivers take the same 48 kHz FM discriminator stream;
+The DMR, NXDN48, P25, D-STAR, YSF and M17 receivers take the same 48 kHz FM discriminator stream;
 APRS taps it before de-emphasis, because packet radio is sent without pre-emphasis. WFM keeps the
 288 kHz multiplex and hands it to `components/wfm_rds` for stereo and RDS.
 
 - `main/` — board bring-up and keys (`main.c`), USB / tuner control and the DSP task (`radio.c`,
   `dsp.c`), audio output (`audio.c`), display (`ui.c`), the glue between the decoders and the
-  screen (`decoder.c`, `digi_app.c` for NXDN / P25 / D-STAR / YSF, `aprs_app.c`, `wfm_app.c`),
+  screen (`decoder.c`, `digi_app.c` for NXDN / P25 / D-STAR / YSF / M17, `aprs_app.c`, `wfm_app.c`),
   TETRA call following (`follow.c`), the call history (`calllog.c`), the mode names and order
   (`mode_ext.c`), the recorder (`rec.c`: SD card, file,
   task; `recfmt.c`: resampler, Opus
@@ -363,6 +364,12 @@ APRS taps it before de-emphasis, because packet radio is sent without pre-emphas
   the NXDN48, P25 Phase 1, D-STAR DV and System Fusion receive chains, ported from OpenRTX
   `c62/mega`. They stop at channel frames; `main/digi_app.c` feeds the matching vocoder.
   Portable, with host tests; see their READMEs.
+- `components/m17_rx/` — M17 receiver: physical layer written for this application from the M17
+  specification, channel coding by libm17 (the M17 Project's reference library, vendored
+  unmodified). Host tests against the specification's vectors and cross-checks against the
+  independent m17-tools decoder and demodulator; see its README.
+- `components/codec2/` — Codec 2 (modes 3200 and 1600) for M17 voice: upstream codec2-dev sources,
+  unmodified, plus the tables its build generates; checked bit-exact against upstream on the host.
 - `components/dmr_vocoder/` — AMBE+2 3600x2450 decoder (decode only, one static
   instance, no heap, no libm), ported from OpenRTX `lib/dmr_vocoder`. Used by NXDN and by the
   V/D mode 1 and 2 slots of YSF.
@@ -478,6 +485,10 @@ receiver also has its own host test under `components/<name>/host/`.
   identity and counters, and hand the channel frames to the AMBE+2, IMBE or AMBE 3600x2400 decoder,
   so they make audio. There is no transmit side. The ports come from OpenRTX branch `c62/mega`;
   the receivers keep its GPL-3.0-or-later headers and the vocoders its GPL-2.0-or-later ones.
+- M17 is receive only: stream mode (voice), packet mode and BERT; encrypted streams are shown but
+  not played, signatures are not verified. It has been tested on the host with libm17-encoded signals
+  through a simulated FM channel and cross-checked against m17-tools, not yet with a real M17
+  transmitter.
 - TETRA neighbour cells from D-NWRK-BROADCAST are parsed and cached by `components/tetra_rx`
   (`tetra_rx_get_neighbours()`); the panel shows the count and the log the first cell, but the UI
   does not use the list for roaming yet. The uplink receiver (`components/tetra_ul`) is wired to
@@ -496,6 +507,11 @@ AGPL-3.0 (see `LICENSE`). This follows from the parts it is built on:
   `c62/mega` receive PHY (Copyright OpenRTX Contributors). Combined with this AGPL-3.0-only
   application under GPLv3 §13; the original SPDX headers stay in the ported files.
 - `aprs_rx`, `wfm_rds` — AGPL-3.0-only, written for this application.
+- `m17_rx` — AGPL-3.0-only, written for this application, with libm17 (GPL-2.0-or-later, M17
+  Project) vendored unmodified in `components/m17_rx/libm17/`; combined under GPLv3 §13.
+- `codec2` — Codec 2, LGPL-2.1-only (`components/codec2/COPYING`). The application is distributed
+  with its complete source and build files, so it can be rebuilt against a modified Codec 2, as
+  LGPL-2.1 §6 asks.
 - `tetra_ul` — AGPL-3.0-or-later, with the per-burst demodulator ported from OpenRTX
   `TetraDemod.c` (GPL-3.0-or-later), combined under GPLv3 §13.
 - `dmr_vocoder`, `imbe_vocoder`, `dstar_vocoder` — GPL-3.0-or-later wrappers around decoder

@@ -1001,6 +1001,7 @@ void dec_get_lines(demod_mode_t mode, char lines[DEC_LINES][DEC_LINE_LEN]) {
         case MODE_P25:
         case MODE_DSTAR:
         case MODE_YSF:
+        case MODE_M17:
             digi_app_panel(mode, lines);
             break;
         default:

@@ -33,6 +33,8 @@ idf_component_register(
 		p25_rx
 		dstar_rx
 		ysf_rx
+		m17_rx
+		codec2
 		dmr_vocoder
 		imbe_vocoder
 		dstar_vocoder

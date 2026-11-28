@@ -57,7 +57,7 @@ snapshot_t   g_snap;
 scope_t      g_scope;
 
 const char* const mode_names[MODE_COUNT] = {"NFM", "AM", "LSB", "USB", "WFM", "DMR", "TETRA", "APRS",
-                                            "NXDN", "P25", "D-STAR", "YSF"};
+                                            "NXDN", "P25", "D-STAR", "YSF", "M17"};
 
 int mode_from_name(const char* name) {
     for (int i = 0; i < MODE_COUNT; i++) {
@@ -175,6 +175,9 @@ void mode_band_hz(demod_mode_t mode, int32_t* lo, int32_t* hi) {
             break;
         case MODE_P25:  // C4FM 4800 symbol/s, +-1800 Hz deviation
             half = 6250;
+            break;
+        case MODE_M17:  // 4FSK 4800 symbol/s, +-2.4 kHz, RRC 0.5: 9 kHz. tests/test_m17_band.c:
+            half = 5500;  // no loss to 2 kHz off at CNR 8 dB; +-7.5 kHz loses a third at 5 dB
             break;
         case MODE_YSF:  // C4FM 4800 symbol/s with a wider deviation than P25; +-6.25 kHz lost most
             half = 12500;  // voice at 2.7 kHz, +-12.5 kHz is the best at 2 to 3.2 kHz

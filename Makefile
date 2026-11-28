@@ -68,8 +68,8 @@ badgelink:
 	git clone https://github.com/badgeteam/esp32-component-badgelink.git badgelink
 	cd badgelink/tools; ./install.sh
 
-APP_SLUG ?= com.github.n0p.sdr-dv
-APP_REVISION ?= 1
+APP_SLUG ?= nl.tanmatsu.sdr-dv
+APP_REVISION ?= 29
 
 .PHONY: install
 install: build install-metadata
@@ -77,12 +77,12 @@ install:
 	cd badgelink/tools; ./badgelink.sh appfs upload $(APP_SLUG) "SDR DMR/TETRA" $(APP_REVISION) ../../$(BUILD)/application.bin
 
 # The launcher takes the name and the icon of an app from
-# /int/apps/<slug>/metadata.json; the program itself stays in AppFS.
+# /sd/apps/<slug>/metadata.json; the program itself stays in AppFS.
 .PHONY: install-metadata
 install-metadata:
-	cd badgelink/tools; ./badgelink.sh fs mkdir /int/apps/$(APP_SLUG) || true
+	cd badgelink/tools; ./badgelink.sh fs mkdir /sd/apps/$(APP_SLUG) || true
 	cd badgelink/tools; for f in metadata.json icon16.png icon32.png icon64.png; do \
-		./badgelink.sh fs upload /int/apps/$(APP_SLUG)/$$f ../../metadata/$$f || exit 1; done
+		./badgelink.sh fs upload /sd/apps/$(APP_SLUG)/$$f ../../metadata/$$f || exit 1; done
 
 # metadata/icon16.png, icon32.png and icon64.png from icon.png (needs ImageMagick); the
 # results are kept in the repository, so this is only for a new icon.
@@ -94,7 +94,7 @@ appicon:
 
 .PHONY: run
 run:
-	cd badgelink/tools; ./badgelink.sh start com.github.n0p.sdr-dv
+	cd badgelink/tools; ./badgelink.sh start $(APP_SLUG)
 
 # Preparation
 

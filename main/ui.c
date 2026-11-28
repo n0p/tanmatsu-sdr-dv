@@ -568,6 +568,7 @@ static void update_top(void) {
 #define HELP_ANALOG  HELP_KEYS "SPACE squelch  S level  " HELP_FKEYS
 #define HELP_DIGITAL HELP_KEYS "SPACE timeslot  " HELP_FKEYS
 #define HELP_OPENRTX HELP_KEYS "receive only, voice on AMBE/IMBE  " HELP_FKEYS
+#define HELP_M17     HELP_KEYS "receive only, voice on Codec 2  " HELP_FKEYS
 
 // Bottom line: the keys, or what the keys do right now (memories, settings, squelch level), or a
 // short-lived notice.
@@ -600,7 +601,9 @@ void ui_help_text(char* text, size_t len, bool* highlight) {
     } else if (g_sq_adjust) {
         snprintf(text, len, "SQUELCH off   + / - or SPACE switch it on   S or ESC done (+ / - gain again)");
     } else {
-        if (mode_is_digi_port(g_set.mode)) {
+        if (g_set.mode == MODE_M17) {
+            snprintf(text, len, "%s", HELP_M17);
+        } else if (mode_is_digi_port(g_set.mode)) {
             snprintf(text, len, "%s", HELP_OPENRTX);
         } else {
             snprintf(text, len, "%s", mode_is_digital(g_set.mode) ? HELP_DIGITAL : HELP_ANALOG);

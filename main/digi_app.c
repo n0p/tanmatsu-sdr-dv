@@ -8,9 +8,12 @@
 #include "dstar_vocoder.h"
 #include "dmr_vocoder.h"
 #include "imbe_vocoder.h"
+#include "m17_rx.h"
 #include "nxdn_rx.h"
 #include "p25_rx.h"
 #include "ysf_rx.h"
+
+#include "codec2.h"
 
 #include "esp_heap_caps.h"
 #include "esp_memory_utils.h"
@@ -39,8 +42,8 @@ static digi_snap_t snap;
 // Carrier offset. A transmitter a few hundred Hz off (or the dongle's residual error) puts a DC term
 // on the discriminator; 1 kHz of it is as large as the NXDN deviation, and the NXDN and YSF slicers
 // assume none. A slow mean (50 ms) removes it without touching the scrambled data. The D-STAR PHY
-// tracks the offset itself (it needs it within the 13 ms bit sync) and P25 takes its levels from
-// the frame sync, so those two get the samples as they are.
+// tracks the offset itself (it needs it within the 13 ms bit sync), and P25 and M17 take their
+// levels from the frame sync, so those three get the samples as they are.
 #define DIGI_DC_TAU_S 0.05f
 static float digi_dc;
 
@@ -61,6 +64,20 @@ static uint16_t          p25_tg;   // from the last LDU1 whose link control deco
 static uint32_t          p25_src;  // LDU2 and the others do not carry it
 static char              ysf_text[YSF_RX_TEXT_MAX + 1];
 static char              dstar_text[DSTAR_RX_TEXT_LEN + 1];
+
+// M17: the LSF of the current (or last) transmission, the last stream frame, the last packet.
+static m17_lsf_t          m17_lsf;
+static bool               have_m17_lsf;      // an LSF to show (kept after the transmission)
+static bool               m17_lsf_this_tx;   // ... and it belongs to the current transmission
+static m17_stream_frame_t m17_last;
+static bool               have_m17_frame;
+static char               m17_text[M17_RX_TEXT_MAX + 1];
+static char               m17_pkt[64];       // last packet, one line
+// Codec 2 decoders, created with the M17 receiver: 3200 for "voice", 1600 for "voice + data".
+static struct CODEC2*     c2_3200;
+static struct CODEC2*     c2_1600;
+static bool               c2_1600_tried;     // made once per M17 session, on demand
+static bool               have_m17_frame_since_bert;  // a stream/packet after the last BERT run
 
 // ---- speech -------------------------------------------------------------------------------------
 
@@ -306,6 +323,106 @@ static void on_p25(void* user, const p25_rx_frame_t* f) {
     }
 }
 
+// M17 ------------------------------------------------------------------------------------------
+
+static void on_m17_lsf(void* user, const m17_lsf_t* l) {
+    (void)user;
+    if (!m17_lsf_this_tx) m17_pkt[0] = 0;  // a new transmission: the last packet line goes
+    have_m17_frame_since_bert = true;
+    memcpy(&m17_lsf, l, sizeof(m17_lsf));
+    have_m17_lsf    = true;
+    m17_lsf_this_tx = true;
+    if (rx != NULL) {
+        bool complete = false;
+        snprintf(m17_text, sizeof(m17_text), "%s", m17_rx_text((const m17_rx_t*)rx, &complete));
+    }
+}
+
+static void on_m17_stream(void* user, const m17_stream_frame_t* f) {
+    (void)user;
+    memcpy(&m17_last, f, sizeof(m17_last));
+    have_m17_frame            = true;
+    have_m17_frame_since_bert = true;
+
+    // The TYPE comes from the LSF, or after a late entry from LICH chunk 2 (within six frames).
+    // Until it is known nothing is played: the stream could be encrypted or data, and Codec 2 would
+    // make noise of it.
+    if (f->type < 0) return;
+    const uint16_t type  = (uint16_t)f->type;
+    const uint8_t  dtype = (type >> 1) & 3u;
+    if (!(type & 1u) || ((type >> 3) & 3u) != 0) return;  // packet, or encrypted: not played
+    if (dtype != M17_DATA_VOICE && dtype != M17_DATA_VOICE_DATA) return;
+    // A signed stream ends with an authentication frame (FN 7FFB) and four signature frames
+    // (7FFC..7FFE, FFFF): not speech.
+    if ((type & (1u << 11)) && f->fn >= 0x7FFB) return;
+
+    // Each stream frame is 40 ms of speech: two 20 ms Codec 2 3200 frames (8 bytes each), or one
+    // 40 ms Codec 2 1600 frame (the first 8 bytes; the other 8 are data). A frame the Viterbi
+    // decoder does not vouch for still takes its 40 ms, as silence.
+    static int16_t pcm[320];
+    digi_voice_begin(MODE_M17);
+    if (dtype == M17_DATA_VOICE && c2_3200 != NULL) {
+        for (int i = 0; i < 2; i++) {
+            if (f->good) codec2_decode(c2_3200, pcm, &f->payload[8 * i]);
+            digi_voice_frame(f->good ? 0 : -1, pcm);
+        }
+    } else if (dtype == M17_DATA_VOICE_DATA) {
+        // Made on the first such frame, once (31 kB in 11 small blocks, a few hundred us); if it
+        // fails the stream stays silent rather than retrying every 40 ms.
+        if (c2_1600 == NULL && !c2_1600_tried) {
+            c2_1600_tried = true;
+            c2_1600 = codec2_create(CODEC2_MODE_1600);
+            if (c2_1600 == NULL) ESP_LOGE(TAG, "M17: no memory for Codec 2 1600");
+        }
+        if (c2_1600 == NULL) return;
+        if (f->good) codec2_decode(c2_1600, pcm, f->payload);
+        digi_voice_frame(f->good ? 0 : -1, pcm);
+        digi_voice_frame(f->good ? 0 : -1, pcm + 160);
+    }
+}
+
+static void on_m17_packet(void* user, const m17_packet_t* p) {
+    (void)user;
+    const char* src = m17_lsf_this_tx ? m17_lsf.src : "?";
+    const char* dst = m17_lsf_this_tx ? m17_lsf.dst : "?";
+    if (!p->crc_ok) {
+        snprintf(m17_pkt, sizeof(m17_pkt), "packet %u bytes, CRC bad", p->len);
+        return;
+    }
+    // Protocol 0x05: SMS, a NUL-terminated UTF-8 string. 0x02: APRS, text as well.
+    if ((p->protocol == 0x05 || p->protocol == 0x02) && p->len > 1) {
+        static char text[M17_RX_PACKET_MAX];  // not on the DSP task's stack
+        size_t      n = p->len - 1;
+        memcpy(text, &p->data[1], n);
+        text[n] = 0;
+        msglog_put("M17", false, 0, 0, src, dst, p->protocol == 0x05 ? "text" : "aprs", text);
+        snprintf(m17_pkt, sizeof(m17_pkt), "%s \"%.48s\"",
+                 p->protocol == 0x05 ? "SMS" : "APRS", text);
+    } else {
+        char hex[3 * 16 + 1] = {0};
+        for (unsigned i = 0; i < p->len && i < 16; i++) snprintf(&hex[3 * i], 4, "%02X ", p->data[i]);
+        msglog_put("M17", false, 0, 0, src, dst, "data", hex);
+        // The data type is UTF-8-like: a first byte from 0x80 up starts a longer number.
+        if (p->protocol < 0x80) {
+            snprintf(m17_pkt, sizeof(m17_pkt), "packet type %02X, %u bytes", p->protocol, p->len);
+        } else {
+            snprintf(m17_pkt, sizeof(m17_pkt), "packet, extended type, %u bytes", p->len);
+        }
+    }
+}
+
+static void on_m17_bert(void* user, const m17_bert_frame_t* b) {
+    (void)user;
+    (void)b;  // the totals come from the status; this only marks the panel as BERT's
+    have_m17_frame_since_bert = false;
+    m17_pkt[0]                = 0;
+}
+
+static void on_m17_eot(void* user) {
+    (void)user;
+    m17_lsf_this_tx = false;  // the next transmission brings its own LSF (or rebuilds it)
+}
+
 // ---- allocation and receiver lifecycle ----------------------------------------------------------
 
 static void* psram_alloc(size_t n) {
@@ -356,6 +473,13 @@ static void destroy_current(void) {
         case MODE_P25:
             p25_rx_destroy((p25_rx_t*)rx);
             break;
+        case MODE_M17:
+            m17_rx_destroy((m17_rx_t*)rx);
+            if (c2_3200 != NULL) codec2_destroy(c2_3200);
+            if (c2_1600 != NULL) codec2_destroy(c2_1600);
+            c2_3200 = c2_1600 = NULL;
+            c2_1600_tried     = false;
+            break;
         default:
             break;
     }
@@ -378,10 +502,16 @@ static void reset_current(void) {
         case MODE_P25:
             p25_rx_reset((p25_rx_t*)rx);
             break;
+        case MODE_M17:
+            m17_rx_reset((m17_rx_t*)rx);
+            break;
         default:
             break;
     }
     have_nxdn = have_ysf = have_dstar_hdr = have_dstar_frame = have_p25 = false;
+    have_m17_lsf = m17_lsf_this_tx = have_m17_frame = have_m17_frame_since_bert = false;
+    m17_text[0] = 0;
+    m17_pkt[0]  = 0;
     nxdn_good = 0;
     p25_tg  = 0;
     p25_src = 0;
@@ -433,6 +563,27 @@ static void create_current(demod_mode_t mode) {
             cfg.ring_alloc      = psram_alloc;  // the 32 kB sample ring
             cfg.ring_free       = psram_free;
             rx                  = p25_rx_create(&cfg);
+            break;
+        }
+        case MODE_M17: {
+            m17_rx_config_t cfg;
+            m17_rx_config_default(&cfg);
+            // M17 spec: +3 = +2.4 kHz; this discriminator gives positive output for positive
+            // deviation (see NXDN above), as rtl_fm does, which m17-tools' demodulator expects
+            // (checked in components/m17_rx/host/xcheck_demod.cpp).
+            cfg.polarity  = M17_POLARITY_NORMAL;
+            cfg.on_lsf    = on_m17_lsf;
+            cfg.on_stream = on_m17_stream;
+            cfg.on_packet = on_m17_packet;
+            cfg.on_eot    = on_m17_eot;
+            cfg.on_bert   = on_m17_bert;
+            cfg.alloc     = fast_alloc;  // ~20 kB: filter history and ring, read on every sample
+            cfg.free      = psram_free;
+            rx            = m17_rx_create(&cfg);
+            // 31 kB in 11 small blocks (internal RAM). The 1600 decoder, for the rare "voice +
+            // data" streams, is made when the first such frame arrives.
+            c2_3200 = codec2_create(CODEC2_MODE_3200);
+            if (c2_3200 == NULL) ESP_LOGE(TAG, "M17: Codec 2 out of memory");
             break;
         }
         default:
@@ -593,6 +744,109 @@ static void format_p25(digi_snap_t* s) {
     snprintf(s->line[4], MODE_PANEL_LEN, "IMBE decoder: voice plays when frames arrive");
 }
 
+static const char* m17_state_name(m17_state_t v) {
+    switch (v) {
+        case M17_STATE_LSF:
+            return "link setup";
+        case M17_STATE_STREAM:
+            return "stream";
+        case M17_STATE_PACKET:
+            return "packet";
+        case M17_STATE_BERT:
+            return "BERT";
+        default:
+            return "searching";
+    }
+}
+
+static const char* m17_type_name(const m17_lsf_t* l) {
+    if (!l->stream) return "packet";
+    switch (l->data_type) {
+        case M17_DATA_VOICE:
+            return "voice 3200";
+        case M17_DATA_VOICE_DATA:
+            return "voice+data 1600";
+        case M17_DATA_DATA:
+            return "data";
+        default:
+            return "reserved";
+    }
+}
+
+static const char* m17_enc_name(uint8_t e) {
+    switch (e) {
+        case 0:
+            return "clear";
+        case 1:
+            return "SCRAMBLED";
+        case 2:
+            return "AES";
+        default:
+            return "encrypted";
+    }
+}
+
+// BERT (spec "BERT Mode"): a test transmitter sends the PRBS9; the panel shows the bit error rate
+// before the Viterbi decoder (channel) and after it, for tuning and comparing receivers.
+static void format_m17_bert(digi_snap_t* s, const m17_rx_status_t* st) {
+    const m17_bert_totals_t* b = &st->bert;
+    snprintf(s->line[0], MODE_PANEL_LEN, "M17 BERT  %s  frames %lu  PRBS %s",
+             st->state == M17_STATE_BERT ? "receiving" : "ended", (unsigned long)b->frames,
+             b->synced ? "locked" : "searching");
+    snprintf(s->line[1], MODE_PANEL_LEN, "BER after FEC  %.2e  (%lu errors in %lu bits)",
+             b->bits ? (double)b->errors / (double)b->bits : 0.0, (unsigned long)b->errors,
+             (unsigned long)b->bits);
+    snprintf(s->line[2], MODE_PANEL_LEN, "channel BER    %.2e  (%lu of %lu coded bits)",
+             b->channel_bits ? (double)b->channel_errors / (double)b->channel_bits : 0.0,
+             (unsigned long)b->channel_errors, (unsigned long)b->channel_bits);
+    snprintf(s->line[3], MODE_PANEL_LEN, "PRBS locks %lu  lost syncs %lu", (unsigned long)b->locks,
+             (unsigned long)st->lost);
+    snprintf(s->line[4], MODE_PANEL_LEN, "EVM %.1f%%  offset %+.0f Hz  Viterbi %u",
+             (double)(st->evm * 100.0f), (double)st->offset_hz, st->last_viterbi);
+}
+
+static void format_m17(digi_snap_t* s) {
+    m17_rx_status_t st;
+    m17_rx_get_status((const m17_rx_t*)rx, &st);
+    s->available = true;
+    s->synced    = st.state != M17_STATE_HUNT;
+    // The BERT figures stay up after the run until another transmission takes the panel.
+    if (st.state == M17_STATE_BERT || (st.bert.frames > 0 && !have_m17_frame_since_bert)) {
+        format_m17_bert(s, &st);
+        return;
+    }
+    snprintf(s->line[0], MODE_PANEL_LEN, "M17  4FSK 4800 sym/s  %s  frames %lu/%lu",
+             m17_state_name(st.state), (unsigned long)st.stream_good, (unsigned long)st.stream);
+    const char* quality_fmt = "EVM %.1f%%  offset %+.0f Hz  Viterbi %u  LSF %lu  LICH %lu";
+    if (!have_m17_lsf) {
+        snprintf(s->line[1], MODE_PANEL_LEN, "No link setup yet  syncs %lu  packets %lu",
+                 (unsigned long)st.syncs, (unsigned long)st.packets);
+        snprintf(s->line[2], MODE_PANEL_LEN, quality_fmt, (double)(st.evm * 100.0f),
+                 (double)st.offset_hz, st.last_viterbi, (unsigned long)st.lsf_ok,
+                 (unsigned long)st.lsf_lich);
+        snprintf(s->line[3], MODE_PANEL_LEN, "%s", m17_pkt[0] ? m17_pkt : "");
+        snprintf(s->line[4], MODE_PANEL_LEN, "Codec 2 decoder: voice plays when frames arrive");
+        return;
+    }
+    snprintf(s->line[1], MODE_PANEL_LEN, "SRC %s  DST %s  CAN %u%s", m17_lsf.src,
+             m17_lsf.dst[0] ? m17_lsf.dst : "-", m17_lsf.can, m17_lsf.from_lich ? "  (LICH)" : "");
+    snprintf(s->line[2], MODE_PANEL_LEN, "%s  %s%s  FN %u%s", m17_type_name(&m17_lsf),
+             m17_enc_name(m17_lsf.encryption), m17_lsf.is_signed ? "  signed" : "",
+             have_m17_frame ? m17_last.fn : 0, (have_m17_frame && m17_last.last) ? " last" : "");
+    if (m17_pkt[0]) {
+        snprintf(s->line[3], MODE_PANEL_LEN, "%s", m17_pkt);
+    } else if (m17_lsf.encryption == 0 && m17_lsf.subtype == 2 && m17_lsf.ecd1[0]) {
+        snprintf(s->line[3], MODE_PANEL_LEN, "via %s%s%s", m17_lsf.ecd1, m17_lsf.ecd2[0] ? "  reflector " : "",
+                 m17_lsf.ecd2);
+    } else if (m17_lsf.encryption == 0 && m17_lsf.subtype == 1 && m17_lsf.gnss_valid) {
+        snprintf(s->line[3], MODE_PANEL_LEN, "position %.5f %.5f", (double)m17_lsf.lat, (double)m17_lsf.lon);
+    } else {
+        snprintf(s->line[3], MODE_PANEL_LEN, "text \"%s\"", m17_text[0] ? m17_text : "none");
+    }
+    snprintf(s->line[4], MODE_PANEL_LEN, quality_fmt, (double)(st.evm * 100.0f), (double)st.offset_hz,
+             st.last_viterbi, (unsigned long)st.lsf_ok, (unsigned long)st.lsf_lich);
+}
+
 static void refresh(demod_mode_t mode) {
     // The panel is drawn at most 30 times a second; formatting it for every 7 ms block cost 4 % of
     // the DSP core.
@@ -614,6 +868,9 @@ static void refresh(demod_mode_t mode) {
             break;
         case MODE_P25:
             format_p25(&s);
+            break;
+        case MODE_M17:
+            format_m17(&s);
             break;
         default:
             s.available = false;
@@ -647,6 +904,9 @@ void digi_app_feed(demod_mode_t mode, const float* disc, int n) {
             break;
         case MODE_P25:
             p25_rx_process_f32((p25_rx_t*)rx, disc, (size_t)n);
+            break;
+        case MODE_M17:  // tracks the carrier offset itself, from every sync burst
+            m17_rx_process_f32((m17_rx_t*)rx, disc, (size_t)n);
             break;
         default:
             return;
