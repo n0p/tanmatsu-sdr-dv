@@ -174,6 +174,15 @@ typedef struct {
      * see every frame the correlator emits.
      */
     uint8_t drop_bad_lich;
+    /**
+     * Optional allocator for the receiver and its PHY state (two blocks,
+     * about 1.6 kB and 12.4 kB, both touched on every sample).  NULL selects
+     * malloc/free.  On the ESP32-P4 a plain malloc of this size can land in
+     * the uncached LP SRAM when the main internal RAM is fragmented, and the
+     * matched filter then runs about 30 times slower than real time allows.
+     */
+    void *(*alloc)(size_t size);
+    void (*free)(void *ptr);
 } nxdn_rx_config_t;
 
 /* ------------------------------------------------------------------------ */

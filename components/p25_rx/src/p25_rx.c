@@ -46,11 +46,29 @@ p25_rx_t *p25_rx_create(const p25_rx_config_t *cfg)
     if (cfg != NULL && ((cfg->alloc == NULL) != (cfg->free == NULL)))
         return NULL;
 
-    p25_rx_t *rx = alloc_fn(sizeof(struct p25_rx));
+    const size_t ringBytes = P25_RING_LEN * sizeof(int16_t);
+    const bool split = (cfg != NULL) && (cfg->ring_alloc != NULL) && (cfg->ring_free != NULL);
+    p25_rx_t *rx = alloc_fn(sizeof(struct p25_rx) + (split ? 0 : ringBytes));
     if (rx == NULL)
         return NULL;
 
     memset(rx, 0, sizeof(*rx));
+    if (split)
+    {
+        rx->ring = cfg->ring_alloc(ringBytes);
+        if (rx->ring == NULL)
+        {
+            free_fn(rx);
+            return NULL;
+        }
+        rx->ring_free = cfg->ring_free;
+    }
+    else
+    {
+        /* struct p25_rx ends with a float array: the ring that follows it is
+         * aligned for int16_t. */
+        rx->ring = (int16_t *)(void *)(rx + 1);
+    }
     rx->handler = (cfg != NULL) ? cfg->frame_cb : NULL;
     rx->user = (cfg != NULL) ? cfg->user : NULL;
     rx->free_fn = free_fn;
@@ -67,6 +85,8 @@ void p25_rx_destroy(p25_rx_t *rx)
     void (*free_fn)(void *) = rx->free_fn;
     if (free_fn == NULL)
         free_fn = free;
+    if (rx->ring_free != NULL)
+        rx->ring_free(rx->ring);
     free_fn(rx);
 }
 
@@ -116,7 +136,7 @@ void p25_rx_get_status(const p25_rx_t *rx, p25_rx_status_t *st)
 
 size_t p25_rx_instance_size(void)
 {
-    return sizeof(struct p25_rx);
+    return sizeof(struct p25_rx) + P25_RING_LEN * sizeof(int16_t);
 }
 
 const char *p25_rx_version(void)

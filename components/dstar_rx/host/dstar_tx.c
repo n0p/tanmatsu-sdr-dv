@@ -236,7 +236,7 @@ static int nextBit(void)
         if (k == 0) {
             if ((frameIndex % DSTAR_SUPERFRAME) == 0) {
                 for (int i = 0; i < 3; i++)
-                    slowField[i] = (uint8_t)((DSTAR_DATA_SYNC >> (8 * i)) & 0xFF);
+                    slowField[i] = (uint8_t)((DSTAR_DATA_SYNC_LE >> (8 * i)) & 0xFF);
             } else {
                 slowNextField();
                 for (int i = 0; i < 3; i++)

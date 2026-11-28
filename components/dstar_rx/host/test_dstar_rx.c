@@ -205,17 +205,9 @@ static void testFec(void)
     dstar_header_encode(raw, bits);
     dstar_fec_init(&fec);
 
-    /* FNV-1a over the 660 on-air bits, captured from the OpenRTX encoder for
-     * this header: guards the interleave/scrambler port against drift. */
-    {
-        uint32_t hash = 2166136261u;
-        for (int i = 0; i < DSTAR_CODED_BITS; i++) {
-            hash ^= bits[i];
-            hash *= 16777619u;
-        }
-        check(hash == 0xCB353E43u,
-              "encoded bits match the OpenRTX reference hash");
-    }
+    /* The on-air bit order is pinned by testAirHeader(), a header sent by a
+     * real MMDVM hotspot.  (This test used to pin a hash of the OpenRTX
+     * encoder's output, whose interleaver ran backwards.) */
 
     for (int trial = 0; trial < 3; trial++) {
         int errs = (trial == 0) ? 0 : (trial == 1 ? 6 : 20);
@@ -483,6 +475,112 @@ static void testNoise(void)
     dstar_rx_destroy(rx);
 }
 
+/*
+ * What an SDR hands over: discriminator noise until the carrier comes up, and
+ * a carrier that is a few hundred Hz off, i.e. a DC term on the signal.  The
+ * PHY used to slice at zero (500 Hz off was enough to lose everything), keep
+ * the symbol clock it had wandered to on the noise, and spend most of the
+ * noise in false header hunts; each of these alone lost the header.
+ */
+static void testNoiseThenOffset(void)
+{
+    struct dstar_header h;
+    dstar_rx_config_t cfg;
+    dstar_rx_status_t st;
+    struct capture cap;
+
+    printf("noise before the carrier, 40 %% DC offset\n");
+    defaultHeader(&h);
+    int len = 0;
+    int16_t *tx = makeTx(&h, "OFFSET AND NOISE    ", false, 60, &len);
+    if (tx == NULL)
+        return;
+
+    const int noise = 48000;
+    int16_t *sig = (int16_t *)malloc((size_t)(noise + len) * sizeof(int16_t));
+    if (sig == NULL) {
+        free(tx);
+        return;
+    }
+    uint32_t seed = 0x5EEDu;
+    for (int i = 0; i < noise; i++) {
+        seed = seed * 1664525u + 1013904223u;
+        sig[i] = (int16_t)((int32_t)(seed >> 16) - 32768);
+    }
+    /* makeTx swings +-24000; 9600 is the DC of a carrier 480 Hz off. */
+    for (int i = 0; i < len; i++) {
+        int32_t v = (int32_t)tx[i] + 9600;
+        sig[noise + i] = (int16_t)((v > 32767) ? 32767 : v);
+    }
+
+    for (int sign = 0; sign < 2; sign++) {
+        memset(&cap, 0, sizeof(cap));
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.on_header = onHeader;
+        cfg.on_frame = onFrame;
+        cfg.user = &cap;
+        dstar_rx_t *rx = dstar_rx_create(&cfg);
+        if (rx == NULL) {
+            check(0, "dstar_rx_create");
+            break;
+        }
+        runF32(rx, sig, (size_t)(noise + len), sign ? -1.0f : 1.0f);
+        dstar_rx_get_status(rx, &st);
+        printf("  %s: headers=%u frames=%u crc_fail=%u\n",
+               sign ? "inverted" : "normal", (unsigned)st.headers,
+               (unsigned)st.frames, (unsigned)st.header_crc_fail);
+        check(st.headers == 1, "header found after noise and with an offset");
+        check(st.frames >= 59, "frames after noise and with an offset");
+        dstar_rx_destroy(rx);
+    }
+
+    free(sig);
+    free(tx);
+}
+
+/*
+ * A header as an MMDVM hotspot sent it (network to RF), demodulated from the
+ * Tanmatsu's discriminator with a plain slicer: the 660 bits after the frame
+ * sync, two of them wrong.  The port's interleaver ran backwards, which its
+ * own round trip could not see; this vector can.
+ */
+static const char airHeaderHex[] =
+    "20dbe7f0c5bc5824450e042f5e4aa542c0a44d6d82601b64594bccc4d8dbdcee7c"
+    "417e17dc2578d34370fa45c2a37e1dc369e6ee305531f63175394d9b940e4d7654"
+    "23e0cdc433a009d62517daeefa68d27170";
+
+static void testAirHeader(void)
+{
+    printf("header from the air (MMDVM hotspot)\n");
+    int8_t soft[DSTAR_CODED_BITS];
+    for (int i = 0; i < DSTAR_CODED_BITS; i++) {
+        char c = airHeaderHex[i / 4];
+        int v = (c <= '9') ? c - '0' : c - 'a' + 10;
+        soft[i] = ((v >> (3 - (i % 4))) & 1) ? 96 : -96;
+    }
+    static struct dstar_fec fec;
+    struct dstar_header h;
+    dstar_fec_init(&fec);
+    bool ok = dstar_header_decode(&fec, soft, &h);
+    printf("  MY %s/%s UR %s RPT1 %s RPT2 %s, Viterbi %d\n", h.my, h.sfx, h.ur, h.rpt1,
+           h.rpt2, h.viterbi);
+    check(ok, "real header passes the CRC");
+    check(strcmp(h.my, "EA5IDN") == 0 && strcmp(h.sfx, "INFO") == 0, "MY / suffix");
+    check(strcmp(h.ur, "CQCQCQ") == 0, "UR");
+    check(strcmp(h.rpt1, "EA5IDN G") == 0 && strcmp(h.rpt2, "EA5IDN B") == 0, "RPT1 / RPT2");
+
+    /* And the encoder must produce what the hotspot sent, bar the two errors. */
+    uint8_t packed[DSTAR_HEADER_BYTES];
+    uint8_t bits[DSTAR_CODED_BITS];
+    dstar_header_pack(&h, packed);
+    dstar_header_encode(packed, bits);
+    int diff = 0;
+    for (int i = 0; i < DSTAR_CODED_BITS; i++)
+        diff += (bits[i] != (soft[i] > 0));
+    printf("  re-encoded: %d of 660 bits differ\n", diff);
+    check(diff <= 4, "encoder matches the air");
+}
+
 static void testCorruptHeader(void)
 {
     struct dstar_header h;
@@ -518,7 +616,37 @@ static void testCorruptHeader(void)
            (unsigned)st.headers, (unsigned)st.frames, (int)st.state,
            (unsigned)st.header_crc_fail);
     check(st.headers == 0, "destroyed header is not delivered");
-    check(st.frames == 0, "no frames without a header");
+    /* Late entry: the data sync word that closes frame 0 lets the frames
+     * after it through, header or not (frames 1..19 of the 20 sent). */
+    check(st.frames == 19, "late entry on the resync word: frames 1..19");
+    dstar_rx_destroy(rx);
+    free(sig);
+
+    /* The same with the header repeated in the slow data: after the late
+     * entry the copy is the only header there is. */
+    sig = makeTx(&h, NULL, true, 60, &len);
+    if (sig == NULL)
+        return;
+    seed = 0xDEADBEEFu;
+    for (int i = 900; i < 7500 && i < len; i++) {
+        seed = seed * 1664525u + 1013904223u;
+        sig[i] = (int16_t)(((float)(seed >> 8) * (1.0f / 8388608.0f) - 1.0f) *
+                           30000.0f);
+    }
+    rx = dstar_rx_create(&cfg);
+    if (rx == NULL) {
+        check(0, "dstar_rx_create");
+        free(sig);
+        return;
+    }
+    runF32(rx, sig, (size_t)len, 1.0f);
+    dstar_rx_get_status(rx, &st);
+    printf("  repeated header: headers=%u frames=%u header_copies=%u\n",
+           (unsigned)st.headers, (unsigned)st.frames,
+           (unsigned)st.header_copies);
+    check(st.headers == 0, "destroyed header is not delivered");
+    check(st.frames == 59, "late entry: frames 1..59");
+    check(st.header_copies >= 1, "header copy from the slow data after a late entry");
     check(st.header_crc_fail >= 1, "at least one header CRC failure counted");
 
     dstar_rx_destroy(rx);
@@ -735,6 +863,8 @@ int main(void)
     testClean();
     testInverted();
     testNoise();
+    testAirHeader();
+    testNoiseThenOffset();
     testCorruptHeader();
     testResetAndS16();
     testTimingRebase();

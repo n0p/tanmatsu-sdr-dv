@@ -155,6 +155,15 @@ typedef struct
      */
     void *(*alloc)(size_t size);
     void (*free)(void *ptr);
+    /**
+     * Optional second allocator for the 32 kB sample ring alone.  NULL keeps
+     * the ring in the one allocation above.  Given, the instance proper (about
+     * 6 kB, its matched-filter history read on every sample) comes from alloc
+     * and the ring from here, so an application can keep the small hot part
+     * in internal RAM and only the ring in PSRAM.
+     */
+    void *(*ring_alloc)(size_t size);
+    void (*ring_free)(void *ptr);
 } p25_rx_config_t;
 
 typedef struct p25_rx p25_rx_t;
@@ -162,8 +171,9 @@ typedef struct p25_rx p25_rx_t;
 /* ---- receiver ---------------------------------------------------------- */
 
 /**
- * Allocate and configure a receiver: one allocation, sizeof(struct p25_rx),
- * about 38 kB.  Returns NULL on out of memory.
+ * Allocate and configure a receiver: one allocation of about 38 kB, or two
+ * (6 kB + 32 kB) when the configuration has a ring allocator.  Returns NULL
+ * on out of memory.
  */
 p25_rx_t *p25_rx_create(const p25_rx_config_t *cfg);
 

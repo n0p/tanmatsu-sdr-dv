@@ -20,8 +20,14 @@
 /** Frames with a failed LICH parity before AUTO negates the input. */
 #define NXDN_RX_AUTO_FRAMES 3
 
-/** Polarity trials AUTO is allowed before it gives up. */
-#define NXDN_RX_AUTO_TRIALS 2
+/**
+ * Only frames this clean count as evidence for AUTO.  A false sync on noise
+ * comes out at an EVM of 0.22-0.26 and passes the 4-bit LICH parity about
+ * half the time; a real frame, in either polarity, is at 0.06-0.12 on a clean
+ * channel.  Without this gate the noise before a transmission settles the
+ * polarity at random (measured through the app's channel filter).
+ */
+#define NXDN_RX_AUTO_MAX_EVM 0.18f
 
 struct nxdn_rx {
     struct nxdnPhy *phy;
@@ -30,8 +36,7 @@ struct nxdn_rx {
     nxdn_frame_t frame;
     uint8_t auto_flip;   /* AUTO: negate the input samples              */
     uint8_t auto_bad;    /* AUTO: consecutive frames with a bad LICH    */
-    uint8_t auto_tries;  /* AUTO: flips done                            */
-    uint8_t auto_locked; /* AUTO: a frame passed, stop searching        */
+    uint8_t auto_locked; /* AUTO: the last clean frame passed the LICH  */
     int16_t block[NXDN_RX_BLOCK];
 };
 
@@ -121,16 +126,23 @@ static void on_phy_frame(const struct nxdnFrame *f, void *user)
     if (!o->lich_parity_ok)
         rx->status.lich_errors++;
 
-    if ((rx->cfg.polarity == NXDN_POLARITY_AUTO) && (rx->auto_locked == 0u)) {
+    /*
+     * AUTO never settles for good: a run of clean frames that all fail the
+     * LICH parity means the sign is wrong, whatever was decided before.
+     * Noise frames are ignored either way (see NXDN_RX_AUTO_MAX_EVM).  The
+     * wrong sign still passes the 4-bit parity now and then and loses most
+     * frame syncs, so AUTO can take a transmission or two to settle; a front
+     * end whose sign is known should set it instead.
+     */
+    if ((rx->cfg.polarity == NXDN_POLARITY_AUTO)
+        && (o->evm <= NXDN_RX_AUTO_MAX_EVM)) {
         if (o->lich_parity_ok) {
             rx->auto_locked = 1;
             rx->auto_bad = 0;
         } else if (++rx->auto_bad >= NXDN_RX_AUTO_FRAMES) {
             rx->auto_bad = 0;
-            if (rx->auto_tries < NXDN_RX_AUTO_TRIALS) {
-                rx->auto_tries++;
-                rx->auto_flip ^= 1u;
-            }
+            rx->auto_locked = 0;
+            rx->auto_flip ^= 1u;
         }
     }
 
@@ -203,19 +215,26 @@ void nxdn_rx_config_default(nxdn_rx_config_t *cfg)
 
 nxdn_rx_t *nxdn_rx_create(const nxdn_rx_config_t *cfg)
 {
-    nxdn_rx_t *rx = (nxdn_rx_t *)calloc(1, sizeof(*rx));
+    void *(*alloc)(size_t) = ((cfg != NULL) && (cfg->alloc != NULL)) ? cfg->alloc : malloc;
+    void (*release)(void *) = ((cfg != NULL) && (cfg->free != NULL)) ? cfg->free : free;
+    nxdn_rx_t *rx = (nxdn_rx_t *)alloc(sizeof(*rx));
 
     if (rx == NULL)
         return NULL;
+    memset(rx, 0, sizeof(*rx));
 
-    rx->phy = nxdnPhy_create();
+    rx->phy = (struct nxdnPhy *)alloc(nxdnPhy_state_size());
     if (rx->phy == NULL) {
-        free(rx);
+        release(rx);
         return NULL;
     }
+    memset(rx->phy, 0, nxdnPhy_state_size());
+    nxdnPhy_reset(rx->phy);
 
     if (cfg != NULL)
         rx->cfg = *cfg;
+    rx->cfg.alloc = alloc;
+    rx->cfg.free = release;
 
     return rx;
 }
@@ -225,8 +244,9 @@ void nxdn_rx_destroy(nxdn_rx_t *rx)
     if (rx == NULL)
         return;
 
-    nxdnPhy_destroy(rx->phy);
-    free(rx);
+    void (*release)(void *) = rx->cfg.free;
+    release(rx->phy);
+    release(rx);
 }
 
 void nxdn_rx_reset(nxdn_rx_t *rx)

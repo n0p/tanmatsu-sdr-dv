@@ -108,13 +108,23 @@ static float ringAt(struct p25_rx *rx, long index)
  * double here becomes libgcc calls on the per-symbol path, and the coefficients
  * do not need more than a float to the 1e-7 the eye cares about.
  */
-static float ringInterp(struct p25_rx *rx, float pos)
+static float ringInterp(struct p25_rx *rx, long base, float rel)
 {
-    float f = (pos >= 0.0f) ? pos : 0.0f;
-    long i = (long)f;
-    if ((float)i > f)
-        i--;
-    float t = f - (float)i;
+    /* The position is base + rel: base is an absolute sample count, which a
+     * float stops resolving after 2^23 samples (six minutes at 24 kHz); rel
+     * stays within a frame.  With absolute float positions the receiver lost
+     * half its frames after a quarter of an hour in P25 mode and all of them
+     * after half an hour. */
+    long ri = (long)rel;
+    if ((float)ri > rel)
+        ri--;
+    float t = rel - (float)ri;
+    long i = base + ri;
+    if (i < 0)
+    {
+        i = 0;
+        t = 0.0f;
+    }
     float y0 = ringAt(rx, i - 1), y1 = ringAt(rx, i), y2 = ringAt(rx, i + 1),
           y3 = ringAt(rx, i + 2);
     float c0 = -t * (t - 1.0f) * (t - 2.0f) * (1.0f / 6.0f);
@@ -589,16 +599,22 @@ static bool tryFrame(struct p25_rx *rx, long start, struct p25Frame *f)
 {
     float bestScore = -2.0f, bestAp = 0.0f;
     int bestErrs = P25_SYNC_MAX_ERRORS + 1, bestPol = 1;
-    float bestPh = (float)start;
+    float bestPh = 0.0f;   /* relative to start, see ringInterp() */
     bool found = false;
 
-    /* Coarse: every sub-phase in one symbol period. */
+    /* Coarse: every sub-phase in one symbol period.  With five samples a
+     * symbol and five phases every position is a whole sample, where the
+     * Lagrange interpolator returns the sample itself: read it directly.  This
+     * runs once per symbol on every symbol of noise, and the interpolation was
+     * most of the receiver's time on the ESP32-P4. */
+    _Static_assert(P25_SPS == 5.0f && P25_SYNC_PHASES == 5,
+                   "coarse search positions must be whole samples");
     for (int p = 0; p < P25_SYNC_PHASES; p++)
     {
-        float ph = (float)start + (float)p * (P25_SPS / P25_SYNC_PHASES);
+        float ph = (float)p * (P25_SPS / P25_SYNC_PHASES);
         float w[P25_SYNC_SYMBOLS];
         for (int i = 0; i < P25_SYNC_SYMBOLS; i++)
-            w[i] = ringInterp(rx, ph + i * P25_SPS);
+            w[i] = ringAt(rx, start + p + i * 5);
 
         float ap;
         int er, pol;
@@ -632,7 +648,7 @@ static bool tryFrame(struct p25_rx *rx, long start, struct p25Frame *f)
         float sum = 0.0f;
         for (int i = 0; i < P25_SYNC_SYMBOLS; i++)
         {
-            w[i] = ringInterp(rx, ph + i * P25_SPS);
+            w[i] = ringInterp(rx, start, ph + i * P25_SPS);
             sum += w[i];
         }
         float c = sum / P25_SYNC_SYMBOLS;
@@ -647,12 +663,12 @@ static bool tryFrame(struct p25_rx *rx, long start, struct p25Frame *f)
     }
 
     for (int k = 0; k < P25_FRAME_SYMBOLS; k++)
-        rx->symBuf[k] = ringInterp(rx, fine + k * P25_SPS);
+        rx->symBuf[k] = ringInterp(rx, start, fine + k * P25_SPS);
 
     struct p25Levels L = frameLevels(rx->symBuf, P25_FRAME_SYMBOLS);
 #ifdef P25_PHY_TRACE
     fprintf(stderr, "[sy] start %ld ph %.2f sc %.2f ap %.2f e %d pol %d\n",
-            start, (double)(fine - (float)start), bestScore, bestAp, bestErrs,
+            start, (double)fine, bestScore, bestAp, bestErrs,
             bestPol);
 #else
     (void)bestAp;
@@ -664,7 +680,12 @@ static bool tryFrame(struct p25_rx *rx, long start, struct p25Frame *f)
         rx->bits[2 * k + 1] = (uint8_t)(d & 1);
     }
 
-    rx->lastFine = fine;
+    {
+        long fi = (long)fine;
+        if ((float)fi > fine)
+            fi--;
+        rx->lastFineAt = start + fi;
+    }
     f->symbol = start / 5;
     f->syncErrors = bestErrs;
     f->inverted = (bestPol < 0);
@@ -688,11 +709,16 @@ void p25_phy_reset(struct p25_rx *rx)
     p25_rx_frame_cb handler = rx->handler;
     void *user = rx->user;
     void (*free_fn)(void *) = rx->free_fn;
+    int16_t *ring = rx->ring;
+    void (*ring_free)(void *) = rx->ring_free;
 
     memset(rx, 0, sizeof(*rx));
     rx->handler = handler;
     rx->user = user;
     rx->free_fn = free_fn;
+    rx->ring = ring;
+    rx->ring_free = ring_free;
+    memset(ring, 0, P25_RING_LEN * sizeof(int16_t));
 
     p25_sync_symbols(rx->syncPat);
     rx->search = -(long)P25_RING_LEN;
@@ -711,7 +737,7 @@ void p25_phy_reset(struct p25_rx *rx)
 static void frameDecoded(struct p25_rx *rx, long start, bool grid)
 {
     rx->search = start + (long)P25_FRAME_SYMBOLS * 5;
-    rx->rescan = (long)rx->lastFine + 4;
+    rx->rescan = rx->lastFineAt + 4;
     rx->haveGrid = grid;
     rx->lastFrameAt = rx->ringCount;
 }
@@ -803,6 +829,13 @@ static void matched_filter(struct p25_rx *rx, float x)
 {
     rx->inHist[rx->inPos] = x;
     rx->inHist[rx->inPos + P25_MF_TAPS] = x;
+    /* Only every P25_DECIM-th output is used: skip the others. */
+    if (rx->decim + 1 < P25_DECIM)
+    {
+        rx->decim++;
+        rx->inPos = (rx->inPos + 1) % P25_MF_TAPS;
+        return;
+    }
     const float *h = &rx->inHist[rx->inPos];
     float acc0 = 0.0f, acc1 = 0.0f;
     for (int t = 0; t < P25_MF_TAPS - 1; t += 2)

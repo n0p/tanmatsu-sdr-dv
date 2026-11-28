@@ -39,6 +39,12 @@ static const int16_t gauss5[21] = {
 #define BLOCK_SYMBOLS 64 /* symbols per timing block */
 #define FILT_TAPS 21     /* gauss5 length */
 
+/* The bit sync is 1010...10; the 16 bits of it right before the frame sync. */
+#define DSTAR_PREAMBLE16 0xAAAAu
+
+/* Blocks over which the DC estimate settles inside a transmission (~200 ms). */
+#define DC_SLOW_BLOCKS 16
+
 /* ------------------------------------------------------------------ FIR --- */
 
 /**
@@ -124,7 +130,7 @@ static void deliverFrame(struct dstar_phy *p,
         uint32_t got = ((uint32_t)p->frameSlow[0]) |
                        ((uint32_t)p->frameSlow[1] << 8) |
                        ((uint32_t)p->frameSlow[2] << 16);
-        int errs = popcount32((got ^ (uint32_t)DSTAR_DATA_SYNC) & 0xFFFFFFu);
+        int errs = popcount32((got ^ (uint32_t)DSTAR_DATA_SYNC_LE) & 0xFFFFFFu);
         resync = (errs <= 2);
         p->framesSinceSync = resync ? 0u : p->framesSinceSync + 1u;
         if (resync)
@@ -164,18 +170,50 @@ static void bitIn(struct dstar_phy *p, uint8_t bit, int8_t soft,
 
     switch (p->state) {
     case DSTAR_PHY_SEARCH: {
-        /* 15-bit frame sync 111011001010000 (STD-7 4.1.1 b), MSB first.  Both
+        /* 15-bit frame sync 111011001010000 (STD-7 4.1.1 b), MSB first, and
+         * the last 16 bits of the 1010 bit sync in front of it.  Both
          * polarities are accepted; a false lock is thrown away by the header
-         * CRC. */
-        uint32_t want = (uint32_t)DSTAR_FRAME_SYNC & 0x7FFFu;
-        uint32_t hist = (uint32_t)p->bitHist & 0x7FFFu;
+         * CRC.  The sync alone, with two errors allowed, matches noise about
+         * 35 times a second, and every false lock then spends the 137 ms of
+         * a header out of the hunt: on an open channel most real headers
+         * were missed.  With the bit sync the rate is one every minute. */
+        uint32_t want = (DSTAR_PREAMBLE16 << DSTAR_FRAME_SYNC_BITS)
+                        | ((uint32_t)DSTAR_FRAME_SYNC & 0x7FFFu);
+        uint32_t hist = (uint32_t)p->bitHist & 0x7FFFFFFFu;
         int errsN = popcount32(hist ^ want);
-        int errsI = popcount32(hist ^ (want ^ 0x7FFFu));
-        if (errsN <= 2 || errsI <= 2) {
+        int errsI = popcount32(hist ^ (want ^ 0x7FFFFFFFu));
+        if (errsN <= 3 || errsI <= 3) {
             p->state = DSTAR_PHY_HEADER;
             p->headerBit = 0;
             p->lastSyncErrors = (errsN < errsI) ? errsN : errsI;
+            break;
         }
+
+        /* Late entry: the data sync word that replaces the slow data of
+         * every 21st frame.  Without it a missed header (tuned in during
+         * the call, or one bit error too many) costs the whole transmission.
+         * The word has to be exact: a false entry plays noise through the
+         * vocoder until the next resync is missed. */
+        const uint32_t got = (uint32_t)p->bitHist & 0xFFFFFFu;
+        const uint32_t ds = (uint32_t)DSTAR_DATA_SYNC & 0xFFFFFFu;
+        bool flip = false;
+        if (got != ds) {
+            if ((got ^ 0xFFFFFFu) != ds)
+                break;
+            flip = true;
+        }
+        if (flip) {
+            /* bitHist already holds the corrected bits of the old sign */
+            p->polarity ^= 1u;
+            p->bitHist = ~p->bitHist;
+        }
+        p->state = DSTAR_PHY_DATA;
+        p->lateEntry = true;
+        p->frameIndex = 1; /* the word closed frame 0 of a superframe */
+        p->framesSinceSync = 0;
+        p->framesThisTx = 0;
+        p->resyncs++;
+        resetFrame(p);
         break;
     }
 
@@ -193,6 +231,7 @@ static void bitIn(struct dstar_phy *p, uint8_t bit, int8_t soft,
                 if (ok) {
                     p->polarity ^= 1u;
                     p->state = DSTAR_PHY_DATA;
+                    p->lateEntry = false;
                     p->frameIndex = 0;
                     p->framesSinceSync = 0;
                     p->framesThisTx = 0;
@@ -206,6 +245,7 @@ static void bitIn(struct dstar_phy *p, uint8_t bit, int8_t soft,
                 }
             } else {
                 p->state = DSTAR_PHY_DATA;
+                p->lateEntry = false;
                 p->frameIndex = 0;
                 p->framesSinceSync = 0;
                 p->framesThisTx = 0;
@@ -249,7 +289,14 @@ static void bitIn(struct dstar_phy *p, uint8_t bit, int8_t soft,
             p->frameIndex++;
             resetFrame(p);
 
-            if (p->framesSinceSync > 2u * DSTAR_SUPERFRAME) {
+            /* framesSinceSync counts the superframes whose resync word was
+             * missed (see deliverFrame).  Two in a row (840 ms) and the
+             * carrier is gone without an end pattern; the old test, more
+             * than 42 of them, kept feeding noise to the vocoder for 17 s.
+             * A late entry has not been confirmed by a header: one missed
+             * resync and it was noise after all. */
+            if (p->framesSinceSync >= 2u
+                || (p->lateEntry && p->framesSinceSync > 0u)) {
                 p->state = DSTAR_PHY_SEARCH;
                 p->eot++;
                 if (cb != NULL && cb->on_eot != NULL)
@@ -310,7 +357,7 @@ static void runBlock(struct dstar_phy *p,
 
             int32_t acc = 0;
             for (int s = 0; s < BLOCK_SYMBOLS; s++) {
-                int32_t y = interpAt(p, i0 + (uint32_t)(s * SPS), mu);
+                int32_t y = interpAt(p, i0 + (uint32_t)(s * SPS), mu) - p->dc;
                 acc += (y < 0) ? -y : y;
             }
             if (acc > bestMetric) {
@@ -325,12 +372,34 @@ static void runBlock(struct dstar_phy *p,
     if (bestMetric < 0)
         return;
 
-    int32_t level = bestMetric / BLOCK_SYMBOLS;
+    /*
+     * Carrier offset.  A receiver that is not exactly on frequency adds a DC
+     * term to the discriminator, and 500 Hz of it is already 40 % of the
+     * 1.2 kHz deviation: slicing at zero then fails.  While hunting, every
+     * block takes its own mean, which during the 1010 bit sync is exactly the
+     * offset; inside a transmission the estimate only follows slowly, so the
+     * data cannot pull it.
+     */
+    int32_t sum = 0;
+    for (int s = 0; s < BLOCK_SYMBOLS; s++)
+        sum += interpAt(p, bestI + (uint32_t)(s * SPS), bestMu);
+    const int32_t mean = sum / BLOCK_SYMBOLS;
+    if (p->state == DSTAR_PHY_SEARCH)
+        p->dc = mean;
+    else
+        p->dc += (mean - p->dc) / DC_SLOW_BLOCKS;
+
+    int32_t level = 0;
+    for (int s = 0; s < BLOCK_SYMBOLS; s++) {
+        int32_t y = interpAt(p, bestI + (uint32_t)(s * SPS), bestMu) - p->dc;
+        level += (y < 0) ? -y : y;
+    }
+    level /= BLOCK_SYMBOLS;
     if (level < 1)
         level = 1;
 
     for (int s = 0; s < BLOCK_SYMBOLS; s++) {
-        int32_t y = interpAt(p, bestI + (uint32_t)(s * SPS), bestMu);
+        int32_t y = interpAt(p, bestI + (uint32_t)(s * SPS), bestMu) - p->dc;
         int32_t sc = (y * 96) / level;
         if (sc > 127)
             sc = 127;
@@ -368,12 +437,14 @@ void dstar_phy_reset(struct dstar_phy *p)
     p->decPhase = 0;
     p->yTotal = 0;
     p->symPosQ8 = 3 * 256;
+    p->dc = 0;
     p->state = DSTAR_PHY_SEARCH;
     p->bitHist = 0;
     p->headerBit = 0;
     p->frameIndex = 0;
     p->framesSinceSync = 0;
     p->polarity = 0;
+    p->lateEntry = false;
     p->lastSyncErrors = 0;
     p->totalBits = 0;
     p->lastLevel = 0;

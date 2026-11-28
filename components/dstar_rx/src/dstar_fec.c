@@ -154,7 +154,15 @@ static inline uint8_t pnBit(const uint8_t pn[PN_BYTES], uint16_t k)
 
 /* -------------------------------------------------------------- coder --- */
 
-/* Next on-air position of the 24-column interleaver (STD-7 Ap2.2). */
+/*
+ * The 24-column interleaver (STD-7 Ap2.2).  Stepping nextSlot() from 0 gives,
+ * for the j-th bit on air, the position of that bit in the coded (convolution
+ * output) order: air bit j carries coded bit slot_j.  The port had it the
+ * other way round (coded bit j sent at air position slot_j) in both the
+ * encoder and the decoder, so its own round trip worked and no header from a
+ * real radio ever passed the CRC.  Checked on a header an MMDVM hotspot sent
+ * (test_dstar_rx.c, testAirHeader).
+ */
 static inline uint16_t nextSlot(uint16_t k)
 {
     k = (uint16_t)(k + 24);
@@ -172,24 +180,24 @@ void dstar_header_encode(const uint8_t hdr[DSTAR_HEADER_BYTES],
 
     pnPack(pn);
 
+    uint8_t coded[DSTAR_CODED_BITS];
     uint8_t d1 = 0;
     uint8_t d2 = 0;
-    uint16_t k = 0;
 
     for (uint16_t i = 0; i < DSTAR_HEADER_INFO_BITS + 2; i++) {
         uint8_t b = (i < DSTAR_HEADER_INFO_BITS)
                         ? (uint8_t)((hdr[i >> 3] >> (i & 7)) & 1u)
                         : 0u;
-        uint8_t g1 = (uint8_t)(b ^ d1 ^ d2); /* generator 7 */
-        uint8_t g0 = (uint8_t)(b ^ d2);      /* generator 5 */
-
-        bits[k] = (uint8_t)(g1 ^ pnBit(pn, k));
-        k = nextSlot(k);
-        bits[k] = (uint8_t)(g0 ^ pnBit(pn, k));
-        k = nextSlot(k);
-
+        coded[2 * i] = (uint8_t)(b ^ d1 ^ d2); /* generator 7 */
+        coded[2 * i + 1] = (uint8_t)(b ^ d2);  /* generator 5 */
         d2 = d1;
         d1 = b;
+    }
+
+    uint16_t k = 0;
+    for (uint16_t j = 0; j < DSTAR_CODED_BITS; j++) {
+        bits[j] = (uint8_t)(coded[k] ^ pnBit(pn, j));
+        k = nextSlot(k);
     }
 }
 
@@ -210,22 +218,27 @@ bool dstar_header_decode(struct dstar_fec *fec,
 
     pnPack(pn);
 
+    /* Descramble on air positions, then put each bit at its coded position. */
+    int8_t coded[DSTAR_CODED_BITS];
+    {
+        uint16_t slot = 0;
+        for (uint16_t j = 0; j < DSTAR_CODED_BITS; j++) {
+            int8_t v = soft[j];
+            if (pnBit(pn, j))
+                v = (int8_t)(-v);
+            coded[slot] = v;
+            slot = nextSlot(slot);
+        }
+    }
+
     metric[0] = 0;
     metric[1] = -1000000;
     metric[2] = -1000000;
     metric[3] = -1000000;
 
-    uint16_t k = 0;
     for (int i = 0; i < DSTAR_HEADER_INFO_BITS + 2; i++) {
-        int32_t a = soft[k];
-        if (pnBit(pn, k))
-            a = -a;
-        k = nextSlot(k);
-
-        int32_t b = soft[k];
-        if (pnBit(pn, k))
-            b = -b;
-        k = nextSlot(k);
+        int32_t a = coded[2 * i];
+        int32_t b = coded[2 * i + 1];
 
         next[0] = next[1] = next[2] = next[3] = -1000000;
 
@@ -264,16 +277,9 @@ bool dstar_header_decode(struct dstar_fec *fec,
     {
         uint8_t d1 = 0;
         uint8_t d2 = 0;
-        k = 0;
         for (int i = 0; i < DSTAR_HEADER_INFO_BITS + 2; i++) {
-            int32_t a = soft[k];
-            if (pnBit(pn, k))
-                a = -a;
-            k = nextSlot(k);
-            int32_t b = soft[k];
-            if (pnBit(pn, k))
-                b = -b;
-            k = nextSlot(k);
+            int32_t a = coded[2 * i];
+            int32_t b = coded[2 * i + 1];
 
             uint8_t bit = out[i];
             int g1 = bit ^ d1 ^ d2;

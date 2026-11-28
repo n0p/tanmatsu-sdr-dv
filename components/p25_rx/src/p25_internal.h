@@ -68,7 +68,7 @@ struct p25_rx
     long ringCount;                /**< Samples written since the reset     */
     long search;                   /**< Ring index to try next              */
     long rescan;                   /**< Where to restart when the grid fails*/
-    float lastFine;                /**< Phase of the sync of the last frame */
+    long lastFineAt;               /**< Sample of the sync of the last frame */
     long lastFrameAt;              /**< Sample count of the last frame      */
     bool haveGrid;                 /**< A frame decoded, the next is known  */
     int8_t syncPat[P25_SYNC_SYMBOLS]; /**< The sync as +-1                  */
@@ -82,8 +82,12 @@ struct p25_rx
     p25_rx_status_t st;            /**< Counters and last-frame fields      */
 
     /* Buffers.  The OpenRTX build puts these in PSRAM through a linker
-     * section; here they are simply part of the instance. */
-    int16_t ring[P25_RING_LEN];    /**< Matched-filter output at 24 kHz     */
+     * section.  The ring (32 kB) is its own block when the caller hands in a
+     * ring allocator, so the rest (inHist above all, read 81 times a sample)
+     * can stay in fast internal RAM; otherwise it follows the instance in the
+     * same allocation. */
+    int16_t *ring;                 /**< Matched-filter output at 24 kHz     */
+    void (*ring_free)(void *);     /**< NULL: the ring is part of the instance */
     uint8_t bits[P25_FRAME_BITS];  /**< The frame being decoded, bit/byte   */
     float symBuf[P25_FRAME_SYMBOLS]; /**< Symbols of one sliced frame       */
 };

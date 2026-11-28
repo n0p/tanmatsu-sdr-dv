@@ -164,13 +164,20 @@ void mode_band_hz(demod_mode_t mode, int32_t* lo, int32_t* hi) {
         case MODE_DMR:
             half = 6250;
             break;
-        case MODE_NXDN:
-        case MODE_DSTAR:
-            half = 3125;
+        // The digital modes need room for the carrier offset, not just their occupied bandwidth: with
+        // the earlier +-3.1 kHz, NXDN and D-STAR failed 500 Hz off frequency. Measured end to end
+        // through this filter and fmdisc_run() (2 kHz offset, noise before the carrier).
+        case MODE_NXDN:  // 2400 symbol/s, +-1050 Hz deviation
+            half = 4000;
             break;
-        case MODE_P25:
-        case MODE_YSF:
+        case MODE_DSTAR:  // GMSK 4800 bit/s, +-1200 Hz deviation
+            half = 5000;
+            break;
+        case MODE_P25:  // C4FM 4800 symbol/s, +-1800 Hz deviation
             half = 6250;
+            break;
+        case MODE_YSF:  // C4FM 4800 symbol/s with a wider deviation than P25; +-6.25 kHz lost most
+            half = 12500;  // voice at 2.7 kHz, +-12.5 kHz is the best at 2 to 3.2 kHz
             break;
         case MODE_TETRA:  // 25 kHz channel: 18 kHz symbol rate, root raised cosine with 35 % roll-off
             half = 12500;
@@ -185,7 +192,7 @@ void mode_band_hz(demod_mode_t mode, int32_t* lo, int32_t* hi) {
 }
 
 static void dsp_set_mode(demod_mode_t mode) {
-    float bw = 7500.0f;  // half width of the channel filter; only NFM, AM and DMR run through it
+    float bw = 7500.0f;  // half width of the channel filter; NFM, AM, DMR and the OpenRTX modes use it
     if (mode == MODE_NFM || mode == MODE_AM || mode == MODE_DMR || mode_is_digi_port(mode)) {
         int32_t lo, hi;
         mode_band_hz(mode, &lo, &hi);

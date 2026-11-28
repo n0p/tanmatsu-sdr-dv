@@ -49,8 +49,14 @@ Phase 1: demodulation and framing. It decodes frames, it does not produce audio.
 * **Frame sync**: NXDN FSW `CDF59` (10 symbols, 20 bits) with a 1 bit error
   budget and a sign-only score gate. Both discriminator signs are tried; the
   caller can force one (`nxdn_polarity_t`). `NXDN_POLARITY_AUTO` starts on the
-  PHY's native sign, flips after three consecutive frames with a bad LICH
-  parity, and latches on the first frame that passes.
+  PHY's native sign and flips after three consecutive clean frames (EVM at
+  most 0.18) with a bad LICH parity. It never latches and has no trial limit:
+  it used to latch on the first frame that passed, and on an open channel that
+  was a false sync on noise (they pass the 4-bit parity half the time), so a
+  TS 1-A signal after noise never decoded. The wrong sign still passes the
+  parity now and then, so AUTO can take a transmission or two; a front end
+  whose sign is known should set it (an SDR's discriminator is TS 1-A:
+  `NXDN_POLARITY_INVERTED`).
 * **LICH**: 8 dibits, 7 control bits, even parity over the top 4. Reported with
   the raw byte, the parity result, RF channel type, USC, steal and direction.
 * **Scrambler**: 9 bit LFSR (`X⁹+X⁴+1`, seed from TS 1-A table 4.6-1),

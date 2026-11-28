@@ -64,6 +64,7 @@ struct dstar_phy {
     int16_t yRing[512];
     uint32_t yTotal;
     int32_t symPosQ8;
+    int32_t dc;       /* carrier offset seen in the 24 kHz stream */
 
     /* bit and frame state */
     enum dstar_phy_state state;
@@ -76,6 +77,7 @@ struct dstar_phy {
     uint32_t frameIndex;
     unsigned framesSinceSync;
     uint8_t polarity;
+    bool lateEntry;   /* in DATA without a header: entered on a resync word */
     int lastSyncErrors;
     uint32_t totalBits;
 

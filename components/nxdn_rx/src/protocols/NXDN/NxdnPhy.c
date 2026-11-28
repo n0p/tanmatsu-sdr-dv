@@ -83,6 +83,9 @@
 #define NXDN_GRID_TOLERANCE 3
 #define NXDN_GRID_MISSES 8
 
+/** EVM up to which a frame with a good LICH may set or keep the grid. */
+#define NXDN_GRID_MAX_EVM 0.20f
+
 /** A frame decoded less than this long ago keeps the mode "synced". */
 #define NXDN_SYNC_TIMEOUT_MS 300
 
@@ -169,6 +172,7 @@ struct nxdnPhy {
     long scan;       ///< Next symbol position to test
     long grid;       ///< Last frame's sync position, -1 when free running
     long gridMisses;
+    long gridHits;   ///< Frames decoded on the current grid, the first included
 
     long lastFrame;  ///< Input index of the last decoded frame, -1 if none
 
@@ -242,10 +246,17 @@ bool nxdnPhy_synced(const struct nxdnPhy *phy)
  * Matched filter output at a fractional 24 kHz index: the four-point Lagrange
  * interpolator through the samples around it.
  */
-static float mf_at(const struct nxdnPhy *phy, float pos)
+static float mf_at(const struct nxdnPhy *phy, long base, float rel)
 {
-    long i = (long)pos;
-    float f = pos - (float)i;
+    /* The index is base + rel with base an absolute ring count and rel a few
+     * samples at most: a float stops resolving whole samples of the absolute
+     * count after 2^23 (six minutes at 24 kHz), and with float positions the
+     * receiver decoded nothing after a quarter of an hour in NXDN mode. */
+    long ri = (long)rel;
+    if ((float)ri > rel)
+        ri--;
+    long i = base + ri;
+    float f = rel - (float)ri;
     long oldest = phy->ringIndex - NXDN_RING_LEN + 4;
 
     if ((i < oldest + 1) || (i > phy->ringIndex - 2))
@@ -273,8 +284,7 @@ static float mf_at(const struct nxdnPhy *phy, float pos)
  */
 static float symbol_at(const struct nxdnPhy *phy, long k, int phase, float d)
 {
-    return mf_at(phy, (float)NXDN_SPS * (float)k + 0.5f * (float)phase
-                 + 0.5f * d);
+    return mf_at(phy, (long)NXDN_SPS * k, 0.5f * (float)phase + 0.5f * d);
 }
 
 /** Fill a window of `n` symbols from symbol k with fractional offset d. */
@@ -519,8 +529,8 @@ static float match_window(const float *v, int8_t polarity, int *errors,
  */
 static bool aperture_pregate(const struct nxdnPhy *phy, long k, float *offset)
 {
-    const long base = (long)lroundf((float)NXDN_SPS * (float)k
-                                    + 0.5f * ((float)phy->phase + phy->timing));
+    const long base = (long)NXDN_SPS * k
+                      + (long)lroundf(0.5f * ((float)phy->phase + phy->timing));
     float best = -1.0f;
     long bestSkew = 0;
 
@@ -920,7 +930,13 @@ static void scan(struct nxdnPhy *phy, nxdnFrameHandler handler, void *user)
                 return;
 
             if (!search_window(phy, phy->scan, target + NXDN_GRID_TOLERANCE, &c)) {
-                if (++phy->gridMisses >= NXDN_GRID_MISSES)
+                /* A grid only one frame has vouched for is dropped at the
+                 * first miss.  On an open channel the noise between two
+                 * transmissions throws up false syncs; one of them used to
+                 * hold the scan on the wrong positions for eight frames, and
+                 * the transmission that followed lost most of its first two
+                 * seconds (all of them, now and then). */
+                if ((++phy->gridMisses >= NXDN_GRID_MISSES) || (phy->gridHits < 2))
                     phy->grid = -1;
 
                 phy->scan = target + NXDN_GRID_TOLERANCE + 1;
@@ -955,8 +971,30 @@ static void scan(struct nxdnPhy *phy, nxdnFrameHandler handler, void *user)
             continue;
         }
 
+        /*
+         * Only a frame that looks real may start or keep a grid: LICH parity
+         * right and either a clean eye or a SACCH whose CRC passed.  The grid
+         * search looks at seven positions around the prediction, where noise
+         * throws up a false sync far more often than in the free scan; with
+         * every decoded frame counting, a grid started by noise kept itself
+         * going on noise, and a transmission starting elsewhere lost up to
+         * all of its first two seconds.  Others are handed on all the same
+         * (the receiver layer drops a bad LICH) but count as a miss.
+         */
+        const bool vouches = frame.lichOk
+                             && ((frame.evm <= NXDN_GRID_MAX_EVM) || frame.sacchOk);
+        if (!vouches) {
+            if ((target >= 0)
+                && ((++phy->gridMisses >= NXDN_GRID_MISSES) || (phy->gridHits < 2)))
+                phy->grid = -1;
+            phy->scan = c.symbol + NXDN_FRAME_SYMBOLS - 4;
+            emit(phy, &frame, handler, user);
+            continue;
+        }
+
         /* Stay on the predicted position, not on where the correlation
          * peaked: snapping to the prediction keeps the grid from creeping. */
+        phy->gridHits = (target >= 0) ? phy->gridHits + 1 : 1;
         phy->grid = (target >= 0) ? target : c.symbol;
         phy->gridMisses = 0;
         phy->scan = c.symbol + NXDN_FRAME_SYMBOLS - 4;

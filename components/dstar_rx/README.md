@@ -66,8 +66,51 @@ data, end pattern) and assert:
 * FEC decoding with 0, 6 and 20 channel bit errors, and rejection of random
   soft bits;
 * an inverted discriminator (decoded, polarity latched);
-* noise-only and destroyed-header negative cases (no header, no frames);
+* a second of discriminator noise before the carrier and a 480 Hz carrier
+  offset, in both polarities (header and every frame);
+* noise-only and destroyed-header cases (no header; the frames after the
+  first resync word arrive through late entry);
 * the slow-data unit paths (text, NMEA, D-PRS) and allocation accounting.
+
+## Changes against upstream: on-air compatibility
+
+The upstream receiver and its test transmitter (`host/dstar_tx.c`) agreed
+with each other and with no real radio, so every host test passed and nothing
+sent by a real radio decoded.  Both were found on 2026-11-28 with an MMDVM
+hotspot (WPSD) replaying recorded DCS traffic into the Tanmatsu:
+
+* **Data sync word.**  The resync word of every 21st frame is
+  `1010101010 1101000 1101000` on air, packed as `{0x55, 0x2D, 0x16}` (first
+  bit = bit 0 of byte 0, as MMDVMHost's `DSTAR_DATA_SYNC_BYTES`).  The port
+  compared the packed slow field with `0xAAB468`, which is the same word in
+  MMDVM's shift-register order, and the test transmitter sent those bytes.
+  Real transmissions never resynchronised; now `DSTAR_DATA_SYNC_LE` is used
+  for the packed field and `DSTAR_DATA_SYNC` for the bit history.
+* **Header interleaver.**  `nextSlot()` gives, for air bit *j*, the coded bit
+  it carries.  The port used it the other way round in both the encoder and
+  the decoder.  A real header (`testAirHeader`, 660 bits demodulated from the
+  hotspot) now decodes with 2 Viterbi corrections and re-encodes to the air
+  bits; the old code got about 80 and a CRC failure.
+
+## Changes against upstream for an SDR front end
+
+The C62 radio delivers a calibrated, squelched discriminator. An SDR delivers
+noise between transmissions and a carrier that is rarely exactly on frequency,
+and the upstream PHY lost almost every header that way:
+
+* **Carrier offset.** Bits were sliced at zero; 500 Hz off (40 % of the
+  deviation) lost everything. Each 64-symbol block now takes its mean as the
+  DC estimate while hunting (during the 1010 bit sync that is exactly the
+  offset) and follows it over ~200 ms inside a transmission.
+* **Frame sync.** The 15-bit sync with two errors in either polarity matched
+  noise about 35 times a second, and each false match spent the 137 ms of a
+  header outside the hunt. The match now includes the last 16 bits of the bit
+  sync (31 bits, three errors): about one false match a minute.
+* **Late entry.** In the hunt the 24-bit data sync word (every 21st frame)
+  also starts frame delivery, header or not; it has to match exactly, and one
+  missed resync word ends a late entry.
+* **Lost carrier.** Without an end pattern the PHY now goes back to the hunt
+  after two missed resync words (840 ms) instead of 42.
 
 ## What is missing
 

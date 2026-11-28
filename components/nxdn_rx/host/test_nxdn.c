@@ -967,6 +967,103 @@ static void test_polarity(void)
     CHECK_EQ(st.lich_errors, st.decoded);
 }
 
+/*
+ * An FM receiver with no carrier puts out noise, and the correlator finds
+ * false syncs in it whose LICH parity passes about half the time.  The old
+ * AUTO latched on the first such pass and stopped searching, so a TS 1-A
+ * signal after a stretch of noise never decoded.  Now noise is not evidence
+ * and nothing latches: by the second transmission AUTO must be on the right
+ * sign.  (The first frames after the noise are lost either way while the PHY
+ * re-learns its levels.)
+ */
+static void test_polarity_after_noise(void)
+{
+    g_test = "test_polarity_after_noise";
+
+    enum { NOISE = 96000, FRAMES = 12 };
+    gen_frame_t g[FRAMES];
+    gen_channel_t ch;
+    capture_t cap;
+    nxdn_rx_config_t cfg;
+    uint32_t seed = 0xC0FFEEu;
+
+    for (int i = 0; i < FRAMES; i++)
+        gen_default(&g[i], 2, 2, 3, 0x2600u + (uint32_t)i);
+
+    channel_default(&ch);
+    ch.invert = 0; /* TS 1-A: what an SDR's discriminator delivers */
+
+    const size_t sig = gen_stream_samples(FRAMES);
+    int16_t *pcm = (int16_t *)malloc((NOISE + sig) * sizeof(int16_t));
+    CHECK(pcm != NULL);
+    if (pcm == NULL)
+        return;
+
+    /* Carrier off: the phase step is uniform over +-pi, i.e. +-51471 LSB at
+     * NXDN_RX_F32_SCALE, clipped to the int16 range. */
+    for (size_t i = 0; i < NOISE; i++) {
+        seed = seed * 1664525u + 1013904223u;
+        pcm[i] = (int16_t)((int32_t)(seed >> 16) - 32768);
+    }
+    const size_t n = NOISE + gen_stream(g, FRAMES, &ch, &pcm[NOISE]);
+
+    nxdn_rx_config_default(&cfg);
+    cfg.on_frame = capture_cb;
+    cfg.user = &cap;
+    nxdn_rx_t *rx = nxdn_rx_create(&cfg);
+    CHECK(rx != NULL);
+    if (rx != NULL) {
+        for (int pass = 0; pass < 2; pass++) {
+            cap.n = 0;
+            for (size_t i = 0; i < n; i += 960)
+                nxdn_rx_process_s16(rx, &pcm[i], ((n - i) > 960) ? 960 : (n - i));
+        }
+        /* The PHY needs several frames to find its levels again after
+         * full-scale noise; the old AUTO got 5 here, stuck on a sign it had
+         * picked from the noise. */
+        printf("  AUTO, second transmission: %d of %d frames\n", cap.n, FRAMES);
+        CHECK(cap.n >= 8);
+        for (int i = 0; (i < cap.n) && (i < MAX_FRAMES); i++)
+            CHECK_EQ(cap.f[i].lich_parity_ok, 1);
+        nxdn_rx_destroy(rx);
+    }
+
+    /* And with the sign set, the first transmission decodes. */
+    cfg.polarity = NXDN_POLARITY_INVERTED;
+    rx = nxdn_rx_create(&cfg);
+    CHECK(rx != NULL);
+    if (rx != NULL) {
+        cap.n = 0;
+        for (size_t i = 0; i < n; i += 960)
+            nxdn_rx_process_s16(rx, &pcm[i], ((n - i) > 960) ? 960 : (n - i));
+        printf("  TS 1-A sign set, first transmission: %d of %d frames\n", cap.n, FRAMES);
+        CHECK(cap.n >= 4);
+        nxdn_rx_destroy(rx);
+    }
+
+    free(pcm);
+}
+
+static int g_allocs, g_frees;
+static void *count_alloc(size_t n) { g_allocs++; return malloc(n); }
+static void count_free(void *p) { g_frees++; free(p); }
+
+/* The optional allocator takes both state blocks, and gives them back. */
+static void test_allocator(void)
+{
+    g_test = "test_allocator";
+    nxdn_rx_config_t cfg;
+    nxdn_rx_config_default(&cfg);
+    cfg.alloc = count_alloc;
+    cfg.free = count_free;
+    g_allocs = g_frees = 0;
+    nxdn_rx_t *rx = nxdn_rx_create(&cfg);
+    CHECK(rx != NULL);
+    CHECK_EQ(g_allocs, 2);
+    nxdn_rx_destroy(rx);
+    CHECK_EQ(g_frees, 2);
+}
+
 static void test_chunking(void)
 {
     static const size_t chunk[] = { 1, 7, 480, 960, 4800 };
@@ -1391,6 +1488,8 @@ int main(void)
     test_stream();
     test_impaired();
     test_polarity();
+    test_polarity_after_noise();
+    test_allocator();
     test_chunking();
     test_negative();
     test_api();

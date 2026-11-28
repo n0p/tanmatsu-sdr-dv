@@ -54,6 +54,16 @@
  *  (STD-7 4.1.2 d): 10-bit bit sync + the 1101000 M-sequence twice. */
 #define DSTAR_DATA_SYNC 0xAAB468u
 #define DSTAR_DATA_SYNC_BITS 24
+/*
+ * Two views of the same 24 air bits, 1010101010 1101000 1101000.  MMDVM's
+ * DATA_SYNC_DATA (0xAAB468 above) is a shift register with the first bit on
+ * air at the top, which is how bitHist holds it.  A frame's slow field is
+ * packed first bit = bit 0 of byte 0, as MMDVMHost's DSTAR_DATA_SYNC_BYTES
+ * {0x55, 0x2D, 0x16}; read as a little-endian word that is 0x162D55.  The
+ * port compared the packed field with 0xAAB468 and its test transmitter sent
+ * those bytes, so the two agreed with each other and with no real radio.
+ */
+#define DSTAR_DATA_SYNC_LE 0x162D55u
 
 /** End pattern, 48 bits: 32 bits of bit sync + "000100110101111" + 0
  *  (STD-7 4.1.2 h), stored as on-air bytes, LSB first per byte. */

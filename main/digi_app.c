@@ -13,6 +13,7 @@
 #include "ysf_rx.h"
 
 #include "esp_heap_caps.h"
+#include "esp_memory_utils.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -35,6 +36,14 @@ static void*             rx;
 
 static digi_snap_t snap;
 
+// Carrier offset. A transmitter a few hundred Hz off (or the dongle's residual error) puts a DC term
+// on the discriminator; 1 kHz of it is as large as the NXDN deviation, and the NXDN and YSF slicers
+// assume none. A slow mean (50 ms) removes it without touching the scrambled data. The D-STAR PHY
+// tracks the offset itself (it needs it within the 13 ms bit sync) and P25 takes its levels from
+// the frame sync, so those two get the samples as they are.
+#define DIGI_DC_TAU_S 0.05f
+static float digi_dc;
+
 // The last frame of each receiver, copied in its callback. Only the DSP task writes these; the
 // panel gets the formatted snapshot instead.
 static nxdn_frame_t      nxdn_last;
@@ -44,9 +53,12 @@ static dstar_rx_frame_t  dstar_last;
 static p25_rx_frame_t    p25_last;
 static bool              have_nxdn;
 static bool              have_ysf;
-static bool              have_dstar_hdr;
+static bool              have_dstar_hdr;    // a header to show (kept after the transmission)
+static bool              dstar_hdr_this_tx;  // ... and it belongs to the current transmission
 static bool              have_dstar_frame;
 static bool              have_p25;
+static uint16_t          p25_tg;   // from the last LDU1 whose link control decoded:
+static uint32_t          p25_src;  // LDU2 and the others do not carry it
 static char              ysf_text[YSF_RX_TEXT_MAX + 1];
 static char              dstar_text[DSTAR_RX_TEXT_LEN + 1];
 
@@ -91,6 +103,14 @@ static void digi_voice_begin(demod_mode_t mode) {
 static void digi_voice_out(const int16_t* pcm, int n) {
     digi_voice_last_us = esp_timer_get_time();
     dec_speech_out(pcm, n);
+}
+
+// One 20 ms voice frame. The speech arrives in bursts (four frames per NXDN frame, five per YSF
+// frame, nine per P25 LDU) and the audio ring is fed from them alone: a frame the vocoder refuses
+// still takes its 20 ms, or the speech after it plays early and the ring runs dry.
+static void digi_voice_frame(int rc, const int16_t* pcm) {
+    static const int16_t silence[160];
+    digi_voice_out(rc >= 0 ? pcm : silence, 160);
 }
 
 static const char* nxdn_type_name(nxdn_frame_type_t t) {
@@ -175,8 +195,16 @@ static const char* dstar_state_name(dstar_rx_state_t v) {
 
 // ---- callbacks ---------------------------------------------------------------------------------
 
+static uint32_t nxdn_good;  // frames that passed the check below, for the panel
+
 static void on_nxdn(void* user, const nxdn_frame_t* f) {
     (void)user;
+    // A false sync on the noise between transmissions passes the 4-bit LICH parity half the time.
+    // Those come out at an EVM of 0.22-0.26, real frames at 0.06-0.12; a good SACCH CRC also
+    // vouches for the frame. Anything else is neither shown nor played (it would be about one
+    // second of garbage a minute on an open channel).
+    if (!(f->evm <= 0.2f || f->sacch_ok)) return;
+    nxdn_good++;
     memcpy(&nxdn_last, f, sizeof(nxdn_last));
     have_nxdn = true;
 
@@ -184,17 +212,19 @@ static void on_nxdn(void* user, const nxdn_frame_t* f) {
         static int16_t pcm[AMBE_VOCODER_PCM_SAMPLES];
         digi_voice_begin(MODE_NXDN);
         for (unsigned i = 0; i < f->ambe_count && i < NXDN_RX_VCH_PER_FRAME; i++) {
-            if (ambe_vocoder_decode(f->ambe[i], pcm) == 0) {
-                digi_voice_out(pcm, AMBE_VOCODER_PCM_SAMPLES);
-            }
+            digi_voice_frame(ambe_vocoder_decode(f->ambe[i], pcm), pcm);
         }
     }
 }
 
 static void on_ysf(void* user, const ysf_frame_t* f) {
     (void)user;
-    memcpy(&ysf_last, f, sizeof(ysf_last));
-    have_ysf = true;
+    // After the end of a transmission the receiver keeps its frame clock for a few frames, whose
+    // FICH does not decode: keep showing the last real one.
+    if (f->fich.valid) {
+        memcpy(&ysf_last, f, sizeof(ysf_last));
+        have_ysf = true;
+    }
     if (f->text_changed && rx != NULL) {
         uint8_t     complete = 0;
         const char* text     = ysf_rx_text((const ysf_rx_t*)rx, &complete);
@@ -216,7 +246,7 @@ static void on_ysf(void* user, const ysf_frame_t* f) {
             } else if (slot->nbits == 49) {
                 rc = ambe_vocoder_decode_ambe(slot->bits, pcm);
             }
-            if (rc == 0) digi_voice_out(pcm, AMBE_VOCODER_PCM_SAMPLES);
+            digi_voice_frame(rc, pcm);
         }
     }
 }
@@ -224,7 +254,8 @@ static void on_ysf(void* user, const ysf_frame_t* f) {
 static void on_dstar_header(void* user, const dstar_rx_header_t* h) {
     (void)user;
     memcpy(&dstar_hdr, h, sizeof(dstar_hdr));
-    have_dstar_hdr = true;
+    have_dstar_hdr    = true;
+    dstar_hdr_this_tx = true;
 }
 
 static void on_dstar_frame(void* user, const dstar_rx_frame_t* f) {
@@ -232,32 +263,45 @@ static void on_dstar_frame(void* user, const dstar_rx_frame_t* f) {
     memcpy(&dstar_last, f, sizeof(dstar_last));
     have_dstar_frame = true;
 
-    if (have_dstar_hdr && (dstar_hdr.flags[0] & DSTAR_RX_FLAG_DATA)) return;
+    if (dstar_hdr_this_tx && (dstar_hdr.flags[0] & DSTAR_RX_FLAG_DATA)) return;
     static int16_t pcm[DSTAR_VOCODER_PCM_SAMPLES];
     digi_voice_begin(MODE_DSTAR);
-    if (dstar_vocoder_decode(f->voice, pcm) == 0) {
-        digi_voice_out(pcm, DSTAR_VOCODER_PCM_SAMPLES);
-    }
+    digi_voice_frame(dstar_vocoder_decode(f->voice, pcm), pcm);
 }
 
 static void on_dstar_slow(void* user, const dstar_rx_slow_t* s) {
     (void)user;
     if (s->text != NULL) snprintf(dstar_text, sizeof(dstar_text), "%s", s->text);
+    // After a late entry (no header heard) the copy the slow data repeats is the only header.
+    if (s->header_copy_crc_ok && !dstar_hdr_this_tx) {
+        memcpy(&dstar_hdr, &s->header, sizeof(dstar_hdr));
+        have_dstar_hdr    = true;
+        dstar_hdr_this_tx = true;
+    }
+}
+
+static void on_dstar_eot(void* user) {
+    (void)user;
+    dstar_hdr_this_tx = false;  // the next transmission brings its own header (or a copy of it)
 }
 
 static void on_p25(void* user, const p25_rx_frame_t* f) {
     (void)user;
     memcpy(&p25_last, f, sizeof(p25_last));
     have_p25 = true;
+    if (f->lcValid) {
+        p25_tg  = f->talkgroup;
+        p25_src = f->source;
+    }
 
     if (f->voiceCount > 0) {
         static int16_t pcm[IMBE_VOCODER_PCM_SAMPLES];
         digi_voice_begin(MODE_P25);
         for (unsigned i = 0; i < f->voiceCount && i < P25_RX_IMBE_PER_LDU; i++) {
-            if (!f->voiceValid[i]) continue;
-            if (imbe_vocoder_decode_errs(f->voice[i], 0, pcm) == 0) {
-                digi_voice_out(pcm, IMBE_VOCODER_PCM_SAMPLES);
-            }
+            // An uncorrectable codeword still takes its 20 ms: more than 5 errors makes the decoder
+            // repeat the last frame (and mute after a few, TIA-102.BABA 7.7-7.8).
+            const int nerr = f->voiceValid[i] ? 0 : 7;
+            digi_voice_frame(imbe_vocoder_decode_errs(f->voice[i], nerr, pcm), pcm);
         }
     }
 }
@@ -272,6 +316,20 @@ static void* psram_alloc(size_t n) {
 
 static void psram_free(void* p) {
     heap_caps_free(p);
+}
+
+// Main internal RAM for state that is touched on every sample. A plain internal request can be
+// served from the LP SRAM (0x50108000..0x5010FFFF) once the main RAM is fragmented: that memory is
+// uncached and slow, and the NXDN matched filter took 84 % of the DSP core there instead of a few
+// per cent, dropping samples. Refuse it and take PSRAM instead.
+static void* fast_alloc(size_t n) {
+    void* p = heap_caps_malloc(n, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (p != NULL && esp_ptr_in_rtc_dram_fast(p)) {
+        heap_caps_free(p);
+        p = NULL;
+    }
+    if (p == NULL) p = heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    return p;
 }
 
 static void* dstar_alloc(size_t n, void* user) {
@@ -324,6 +382,10 @@ static void reset_current(void) {
             break;
     }
     have_nxdn = have_ysf = have_dstar_hdr = have_dstar_frame = have_p25 = false;
+    nxdn_good = 0;
+    p25_tg  = 0;
+    p25_src = 0;
+    dstar_hdr_this_tx = false;
     ysf_text[0]   = 0;
     dstar_text[0] = 0;
 }
@@ -334,7 +396,13 @@ static void create_current(demod_mode_t mode) {
             nxdn_rx_config_t cfg;
             nxdn_rx_config_default(&cfg);
             cfg.on_frame = on_nxdn;
-            cfg.polarity = NXDN_POLARITY_AUTO;
+            cfg.alloc    = fast_alloc;
+            cfg.free     = psram_free;
+            // The ported PHY's "native" sign is the negation of TS 1-A; this receiver's discriminator
+            // has the TS 1-A sign (positive deviation = positive output, checked on the DMR capture,
+            // which decodes with polarity "normal"). AUTO used to settle on the wrong sign from the
+            // noise before the first transmission and never decoded anything.
+            cfg.polarity = NXDN_POLARITY_INVERTED;
             rx           = nxdn_rx_create(&cfg);
             break;
         }
@@ -351,6 +419,7 @@ static void create_current(demod_mode_t mode) {
             cfg.on_header         = on_dstar_header;
             cfg.on_frame          = on_dstar_frame;
             cfg.on_slow           = on_dstar_slow;
+            cfg.on_eot            = on_dstar_eot;
             cfg.alloc             = dstar_alloc;
             cfg.free              = dstar_free;
             rx                    = dstar_rx_create(&cfg);
@@ -359,8 +428,10 @@ static void create_current(demod_mode_t mode) {
         case MODE_P25: {
             p25_rx_config_t cfg = {0};
             cfg.frame_cb        = on_p25;
-            cfg.alloc           = psram_alloc;
-            cfg.free            = psram_free;
+            cfg.alloc           = fast_alloc;   // ~6 kB read on every sample
+            cfg.free            = psram_free;   // heap_caps_free(): either heap
+            cfg.ring_alloc      = psram_alloc;  // the 32 kB sample ring
+            cfg.ring_free       = psram_free;
             rx                  = p25_rx_create(&cfg);
             break;
         }
@@ -376,6 +447,7 @@ void digi_app_init(void) {
 void digi_app_select(demod_mode_t mode) {
     digi_voice_mode    = MODE_COUNT;
     digi_voice_last_us = 0;
+    digi_dc            = 0.0f;
     if (!mode_is_digi_port(mode)) {
         if (active != MODE_COUNT) destroy_current();
         return;
@@ -408,7 +480,7 @@ static void format_nxdn(digi_snap_t* s) {
     s->available = true;
     s->synced    = st.synced;
     snprintf(s->line[0], MODE_PANEL_LEN, "NXDN48  2400 sym/s  %s  frames %lu",
-             st.synced ? "sync" : "searching", (unsigned long)st.frames);
+             have_nxdn && st.synced ? "sync" : "searching", (unsigned long)nxdn_good);
     if (!have_nxdn) {
         snprintf(s->line[1], MODE_PANEL_LEN, "No frame yet");
         snprintf(s->line[2], MODE_PANEL_LEN, "score %.2f  EVM %.1f%%  sync errors %d",
@@ -513,7 +585,7 @@ static void format_p25(digi_snap_t* s) {
     snprintf(s->line[1], MODE_PANEL_LEN, "%s  BCH %d  %s", p25_duid_name(p25_last.duid),
              p25_last.bchErrors, p25_last.inverted ? "inverted" : "normal");
     snprintf(s->line[2], MODE_PANEL_LEN, "TG %u  SRC %lu  voice %u/9  IMBE err %d",
-             p25_last.talkgroup, (unsigned long)p25_last.source, p25_last.voiceCount,
+             p25_tg, (unsigned long)p25_src, p25_last.voiceCount,
              p25_last.imbeErrors);
     snprintf(s->line[3], MODE_PANEL_LEN, "TSBK %s  op %02X  frames %lu  LDU1 %lu",
              p25_last.tsbkValid ? "ok" : "none", p25_last.tsbkOpcode, (unsigned long)st.frames,
@@ -522,6 +594,12 @@ static void format_p25(digi_snap_t* s) {
 }
 
 static void refresh(demod_mode_t mode) {
+    // The panel is drawn at most 30 times a second; formatting it for every 7 ms block cost 4 % of
+    // the DSP core.
+    static int64_t last_us;
+    const int64_t  now = esp_timer_get_time();
+    if (now - last_us < 50000) return;
+    last_us = now;
     digi_snap_t s;
     memset(&s, 0, sizeof(s));
     switch (mode) {
@@ -546,13 +624,24 @@ static void refresh(demod_mode_t mode) {
 
 void digi_app_feed(demod_mode_t mode, const float* disc, int n) {
     if (mode != active || rx == NULL || disc == NULL || n <= 0) return;
-    switch (mode) {
-        case MODE_NXDN:
-            nxdn_rx_process_f32((nxdn_rx_t*)rx, disc, (size_t)n);
-            break;
-        case MODE_YSF:
-            ysf_rx_process_f32((ysf_rx_t*)rx, disc, (size_t)n);
-            break;
+    if (mode == MODE_NXDN || mode == MODE_YSF) {
+        static float buf[512];
+        const float  a = 1.0f / (DIGI_DC_TAU_S * (float)CH_RATE_48K);
+        while (n > 0) {
+            const int k = n < (int)(sizeof(buf) / sizeof(buf[0])) ? n : (int)(sizeof(buf) / sizeof(buf[0]));
+            for (int i = 0; i < k; i++) {
+                digi_dc += (disc[i] - digi_dc) * a;
+                buf[i]   = disc[i] - digi_dc;
+            }
+            if (mode == MODE_NXDN) nxdn_rx_process_f32((nxdn_rx_t*)rx, buf, (size_t)k);
+            else ysf_rx_process_f32((ysf_rx_t*)rx, buf, (size_t)k);
+            disc += k;
+            n    -= k;
+        }
+        refresh(mode);
+        return;
+    }
+    switch (mode) {  // NXDN and YSF took the DC-removal path above
         case MODE_DSTAR:
             dstar_rx_process_f32((dstar_rx_t*)rx, disc, (size_t)n);
             break;

@@ -85,7 +85,8 @@ underneath are redrawn when the overlay goes away.
 The red line in the middle of the spectrum is the tuned frequency. The amber band around it, with
 its bar on the frequency scale and the two lines down the waterfall, is the part of the spectrum
 the current mode demodulates: 15 kHz in NFM, 10 kHz in AM, 12.5 kHz in DMR, 25 kHz in TETRA,
-6.25 kHz in NXDN and D-STAR, 12.5 kHz in P25 and YSF, 200 kHz in WFM. In LSB and USB the red line is
+8 kHz in NXDN, 10 kHz in D-STAR, 12.5 kHz in P25, 25 kHz in YSF, 200 kHz in WFM (the digital modes
+leave room for a transmitter up to 2 kHz off frequency). In LSB and USB the red line is
 the suppressed carrier and the band is the audio pass band beside it, 0.3 to 2.7 kHz below or above.
 A signal is tuned in when it fills the band.
 
