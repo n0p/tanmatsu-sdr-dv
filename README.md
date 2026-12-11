@@ -38,7 +38,7 @@ name (`nl.tanmatsu.sdr-dv`, "SDR DMR/TETRA").
 | F3 (yellow square) or `M`, then `0`-`9` | load a memory of the current bank |
 | F3 `S` then `0`-`9` | save frequency and mode to a memory of the current bank |
 | F3 then TAB / Fn+TAB | next / previous memory bank (0 – 9), then a number or `S` |
-| `Z` | wide / narrow spectrum (450 kHz / 56 kHz across the screen; 112 kHz in WFM) |
+| `Z` | wide / narrow spectrum (1.15 MHz / 144 kHz across the screen) |
 | SPACE | NFM, AM, LSB, USB, WFM: squelch on / off. DMR, TETRA: which timeslot is heard, AUTO → 1 → 2 (→ 3 → 4) → AUTO |
 | `S` | squelch level: `+` / `-` now move the level, `S` again gives them back to the gain |
 | F2 (orange triangle) | [settings](#settings) |

@@ -69,7 +69,7 @@ badgelink:
 	cd badgelink/tools; ./install.sh
 
 APP_SLUG ?= nl.tanmatsu.sdr-dv
-APP_REVISION ?= 29
+APP_REVISION ?= 30
 
 .PHONY: install
 install: build install-metadata
